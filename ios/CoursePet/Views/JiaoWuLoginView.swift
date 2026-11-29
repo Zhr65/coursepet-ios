@@ -149,8 +149,15 @@ struct JiaoWuLoginView: View {
     private func handleExtracted(_ courses: [Course], diag: ExtractResult.Diag?) {
         extracting = false
         if courses.isEmpty {
+            // 诊断串要包含结构样本，否则「表头取不到 / 格子被包成一行」这类问题
+            // 只靠 tables/sections 几个数字永远定位不到，得让用户反复截图。
             errorDiagText = diag.map {
-                "tables=\($0.tables ?? -1) header=\($0.header == true) sections=\($0.sections ?? -1) week=\($0.week.map(String.init) ?? "nil") cas=\($0.cas == true)"
+                """
+                tables=\($0.tables ?? -1) header=\($0.header == true) sections=\($0.sections ?? -1) \
+                week=\($0.week.map(String.init) ?? "nil") cas=\($0.cas == true) \
+                fallback=\($0.fallback == true) cols=\($0.cols ?? "") \
+                row0=\($0.row0 ?? "") cell=\($0.cell ?? "")
+                """
             }
             let msg = Self.diagnoseMessage(diag)
             // 只有「还没登录」这一类失败改标题；解析类失败仍叫「提取失败」
@@ -206,7 +213,10 @@ struct JiaoWuLoginView: View {
         if (d.sections ?? 0) == 0 {
             return "找到了课表表格，但没读到课程行——页面可能还没加载完。请等课程格子显示出来后再点一次「导入课表」。"
         }
-        return "表格读到了但没解析出课程（节次行 \(d.sections ?? 0) 行）。请点「复制诊断」反馈，凭诊断可精确定位。"
+        // 兜底路径带样本直接进弹窗：用户截一张图就等于把「格子到底长什么样」发回来了
+        let colInfo = d.fallback == true ? "（表头文字取不到，已按列序硬映射）" : ""
+        let sample = (d.cell?.isEmpty == false) ? "\n首个格子：\(d.cell!)" : "\n没读到任何格子内容"
+        return "表格读到了但没解析出课程：节次行 \(d.sections ?? 0) 行\(colInfo)。\(sample)\n\n请点「复制诊断」把这整段发我。"
     }
 
     // 教务凭据（CAS 验证码无法自动登录，自动填充后用户每次只需输验证码）

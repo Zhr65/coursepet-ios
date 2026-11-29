@@ -65,6 +65,12 @@ struct ExtractResult: Decodable {
         let sections: Int?     // 识别出的节次行数
         let week: Int?         // 页面周次下拉当前值（单双周两段式提取的上下文；null=没切周次/全周视图）
         let cas: Bool?         // 是否 CAS 登录页（未登录拦截判据）
+        // 以下四项为 2026-11-30 追加：只给数字定位不到「表头文字取不到 / 格子被包成一行」这类结构问题，
+        // 带上列映射和首个格子的原文样本，一次反馈就能定位，不用再靠用户反复截图。
+        let cols: String?      // 实际生效的列→星期映射，如 "1,2,3,4,5,6,7"
+        let fallback: Bool?    // 是否走了「表头识别失败 → 按列序硬映射」的兜底
+        let row0: String?      // 第一个节次行的首列文本（如「第一大节」）
+        let cell: String?      // 首个非空格子的原始文本行（前 6 行，用 | 分隔）
     }
     let diag: Diag?
 }
@@ -124,15 +130,32 @@ enum SchoolCatalog {
       function looksLikeLocation(line){
         return line.indexOf('【') >= 0 || /(室|楼|馆|场|校区|园区)/.test(line);
       }
-      // 把单元格 DOM 拍平成文本行：<br> 与块级子元素都算换行（金智一格多课两种排法都见过）
+      // 把单元格 DOM 拍平成文本行：<br> 与块级子元素都算换行（金智一格多课三种排法都见过：
+      // <br> 连排 / <div> 各一行 / 内层 <table> 一行一课）。
+      // 嵌套表格必须当块级拆开：老教务常把「课程名 / 周次 / 地点」分别放进内层 <td>，
+      // 不拆的话整格会拍成「计算机网络1-16周(01-02节)实验楼407室」一行，周次行认不出来，
+      // 状态机一条都不吐 → 整张表 0 门课（这正是 sections=5 却 courses=[] 的那类症状）。
       function cellLines(cell){
+        var BLOCK = {DIV:1,P:1,LI:1,TR:1,TABLE:1,TD:1,TH:1,TBODY:1,THEAD:1,UL:1,OL:1,DL:1,DD:1};
         var lines = [], cur = '';
         (function walk(node){
           for (var n = node.firstChild; n; n = n.nextSibling) {
-            if (n.nodeType === 3) { cur += n.textContent; continue; }
+            if (n.nodeType === 3) {
+              // 文本节点里的真实换行也要断行。这一条是最容易漏的：
+              // 不少教务把整格写成 <span>计算机网络</span>\n<span>1-16周(01-02节)</span>，
+              // 或整段文本 + CSS white-space:pre-line，DOM 上没有任何 <br>/<div>。
+              // 只按元素换行的话整格被拍成「计算机网络 1-16周(01-02节) 实验楼407室」一行，
+              // 周次行认不出来、状态机一条都不吐 → header=true、sections=5、courses=[]。
+              var segs = n.textContent.split('\n');
+              for (var si = 0; si < segs.length; si++) {
+                if (si > 0) { lines.push(cur); cur = ''; }
+                cur += segs[si];
+              }
+              continue;
+            }
             if (n.nodeType !== 1) continue;
             if (n.tagName === 'BR') { lines.push(cur); cur = ''; continue; }
-            var isBlock = (n.tagName === 'DIV' || n.tagName === 'P' || n.tagName === 'LI');
+            var isBlock = BLOCK[n.tagName] === 1;
             if (isBlock && cur.trim()) { lines.push(cur); cur = ''; }
             walk(n);
             if (isBlock && cur.trim()) { lines.push(cur); cur = ''; }
@@ -163,12 +186,31 @@ enum SchoolCatalog {
           }
           i = j;
         }
+        // 兜底：页面排版不是「名→周次→地点」时（先出教师、周次在名前、整格被包成一行），
+        // 上面那套状态机会一条都吐不出来。这时以第一个含周次的行当锚点，名字取它前一行的
+        // 非周次文本，取不到再取后一行。名字可能带点杂字，但"整张表 0 门课"比"名字略脏"严重得多。
+        if (!blocks.length) {
+          for (var k = 0; k < lines.length; k++) {
+            if (!isWeek(lines[k])) continue;
+            var nm = (k > 0 && !isWeek(lines[k - 1])) ? lines[k - 1]
+                   : (k + 1 < lines.length && !isWeek(lines[k + 1])) ? lines[k + 1] : '';
+            if (nm) {
+              blocks.push({ name: nm, teacher: '', weekline: lines[k], loc: [] });
+            }
+            break;
+          }
+        }
         return blocks;
       }
       // 按 colspan/rowspan 建网格：备注行跨列、空单元格被 HTML 省略时列号都不错位
       function buildGrid(table){
         var grid = [];
-        Array.from(table.querySelectorAll('tr')).forEach(function(tr, r){
+        // 只收属于本表的 tr：内层嵌套表格的 tr 会被 querySelectorAll 一起抓到，
+        // 混进来会让后面的数据行整体错位（列号对不上星期，课程全落到星期几以外被丢弃）
+        var trs = Array.prototype.filter.call(table.querySelectorAll('tr'), function(tr){
+          return tr.closest('table') === table;
+        });
+        trs.forEach(function(tr, r){
           var col = 0;
           Array.from(tr.querySelectorAll('td,th')).forEach(function(cell){
             var rs = parseInt(cell.getAttribute('rowspan') || '1', 10) || 1;
@@ -247,6 +289,15 @@ enum SchoolCatalog {
           var m = clean(cell.textContent).match(/星期([一二三四五六日])/);
           if (m) colDay[col] = CN_DAY[m[1]];
         });
+        // 表头文字取不到时的兜底：星期可能是图片、伪元素、或跨行合并后文字落在别的格子上。
+        // 国内教务课表列序几乎固定「首列节次 + 周一…周日」，直接按列号硬映射。
+        // 没有这一步时的症状就是 out.header=true、sections 正常、courses 恒空，且看不出原因。
+        if (Object.keys(colDay).length < 7) {
+          var fallback = {};
+          for (var fk = 1; fk <= 7; fk++) fallback[fk] = fk;
+          colDay = fallback;
+          out.headerFallback = true;
+        }
         function parseWeekSpec(spec){
           var weeks = [];
           spec.split(',').forEach(function(part){
@@ -265,13 +316,20 @@ enum SchoolCatalog {
           var per = sectionPeriods(section);
           if (!per) continue;
           out.sections++;
+          if (!out.sampleSection) out.sampleSection = section.slice(0, 24);
           var seenCells = [];   // colspan 单元格在网格里占多列，只认第一个列号
           Object.keys(colDay).forEach(function(colStr){
             var col = parseInt(colStr, 10);
             var cell = row[col];
             if (!cell || seenCells.indexOf(cell) >= 0) return;
             seenCells.push(cell);
-            parseBlocks(cellLines(cell)).forEach(function(b){
+            var cellTxt = cellLines(cell);
+            // 首个有内容的格子留一份原文样本（前 6 行、160 字）：
+            // 解析失败时这是唯一能远程看出「格子到底长什么样」的证据，比只看数字诊断强一个量级
+            if (!out.sampleCell && cellTxt.length) {
+              out.sampleCell = cellTxt.slice(0, 6).join(' | ').slice(0, 160);
+            }
+            parseBlocks(cellTxt).forEach(function(b){
               var name = b.name.replace(/^备注[:：]\s*/, '').trim();
               if (!name) return;
               var weeks = parseWeekSpec((b.weekline.match(/([\d,\-]+)\s*周/) || [null, ''])[1] || '');
@@ -295,6 +353,7 @@ enum SchoolCatalog {
             });
           });
         }
+        out.cols = Object.keys(colDay).join(',');
         return out;
       }
       // 顶层找不到网格表 → 递归 iframe/frame（同源才能读 contentDocument，跨域静默跳过）
@@ -316,7 +375,12 @@ enum SchoolCatalog {
           c.parity = (wk % 2 === 1) ? 'single' : 'double';
         });
       }
-      var diag = { tables: res.tables, header: res.header, sections: res.sections, week: wk, cas: isCasDoc(document) };
+      var diag = { tables: res.tables, header: res.header, sections: res.sections, week: wk,
+                   cas: isCasDoc(document),
+                   cols: res.cols || '',
+                   fallback: res.headerFallback === true,
+                   row0: res.sampleSection || '',
+                   cell: res.sampleCell || '' };
       return JSON.stringify({ courses: res.courses, diag: diag });
     })()
     """#
