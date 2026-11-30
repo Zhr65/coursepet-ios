@@ -128,9 +128,11 @@ class DataManager: ObservableObject {
         reloadAll()
     }
 
-    /// 从磁盘重新加载全部 @Published 镜像属性（init 与 switchDataset 共用）。
+    /// 从磁盘重新加载全部 @Published 镜像属性（init / switchDataset / 备份恢复共用）。
     /// 抽出来是为了避免"切换数据集"时把这段逻辑复制一遍又走偏。
-    private func reloadAll() {
+    /// 必须是唯一实现：曾经在文件尾部另有一份精简版（只重载 courses/homeworks），
+    /// 两份同名直接 invalid redeclaration 编译失败；合并时保留这份全量的（含快递/账本）。
+    func reloadAll() {
         syncPublished(from: loadState())
         homeworks = loadHomeworks()
         parcels = loadList("parcels.json", ParcelItem.self)
@@ -583,14 +585,6 @@ class DataManager: ObservableObject {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd"
         return fmt.string(from: Date())
-    }
-
-    /// 备份恢复后调用：从磁盘重载全部 @Published 镜像，让界面立即反映恢复的数据
-    func reloadAll() {
-        syncPublished(from: loadState())
-        homeworks = loadHomeworks()
-        petLevel = (userDefaults?.object(forKey: Keys.petLevel.key) as? Int) ?? 1
-        petExp = (userDefaults?.object(forKey: Keys.petExp.key) as? Int) ?? 0
     }
 
     // MARK: - @Published 镜像同步
