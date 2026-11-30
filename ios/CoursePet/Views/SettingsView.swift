@@ -617,6 +617,24 @@ struct SettingsView: View {
                         Divider().background(Color.white.opacity(0.12))
                         // 退出登录（已登录时）/ 去登录（跳过登录状态时，回登录页的入口）
                         let isSkipMode = UserDefaults.standard.bool(forKey: "auth.skipped") && !AuthStore.isLoggedIn
+                        // 当前账号（只读）：让用户能确认"本机数据是我自己的"，
+                        // 也顺手把"换账号会切换数据集"这件事显性化
+                        if AuthStore.isLoggedIn, let tokens = AuthStore.load() {
+                            HStack(spacing: 6) {
+                                Image(systemName: "person.crop.circle")
+                                    .foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(tokens.username.map { "当前账号：\($0)" } ?? "当前账号：已登录")
+                                    Text(tokens.userId == nil
+                                         ? "旧版登录态，下次刷新后启用数据隔离"
+                                         : "本机数据按账号隔离，换账号自动切换")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                            }
+                            Divider().background(Color.white.opacity(0.12))
+                        }
                         if AuthStore.isLoggedIn || isSkipMode {
                             Button(role: .destructive) {
                                 Task { @MainActor in
@@ -1385,8 +1403,9 @@ struct SemesterDatePickerView: View {
                     dataManager.semesterStartDate = dateStr
                     // savePublishedState 走完整链路：JSON 双写 + UserDefaults 双写
                     dataManager.savePublishedState()
-                    // 同时直接写 standard UserDefaults，双保险（课表显示直接读这个）
-                    UserDefaults.standard.set(dateStr, forKey: "semester.startDate")
+                    // 同时直接写 standard UserDefaults，双保险（课表显示直接读这个）。
+                    // 键带数据集前缀，与 ScheduleView 的读取口径一致
+                    UserDefaults.standard.set(dateStr, forKey: DataManager.Keys.semesterStartDate.key)
                     onSaved()
                 } label: {
                     HStack {

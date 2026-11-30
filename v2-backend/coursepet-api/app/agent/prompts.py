@@ -55,12 +55,14 @@ def render_memory_section(memories: list[tuple[str, str]] | None) -> str:
 
 def build_system_prompt(user: User, memories: list[tuple[str, str]] | None = None,
                         tasks: list[AgentTask] | None = None,
-                        calendar: str | None = None) -> str:
+                        calendar: str | None = None,
+                        snapshot: str | None = None) -> str:
     """生成 system prompt。时间上下文随每次请求实时生成，模型不需要自己算。
 
     memories：该用户的长期记忆 [(kind, content)]，可为空（不注入该段落）。
     tasks：进行中的异步定时任务，可为空（不注入该段落）。
-    calendar：端侧只读同步的"今天系统日历日程"文本，可为空（不注入该段落）。"""
+    calendar：端侧只读同步的"今天系统日历日程"文本，可为空（不注入该段落）。
+    snapshot：课表/作业/账本的当前状态概览（engine._build_snapshot），可为空。"""
     week = current_week_number(user.semester_start_date)
     if week is not None:
         week_text = f"学期第{week}周（{week_parity_text(week)}）"
@@ -81,6 +83,13 @@ def build_system_prompt(user: User, memories: list[tuple[str, str]] | None = Non
 """
 
     memory_section = render_memory_section(memories)
+
+    # 上一段对话的一句话摘要（记忆提炼时顺带写）：跨会话连续感。
+    # 不放进记忆段——它不是"关于主人的事实"，只是一句"上次聊到哪"
+    summary_section = ""
+    last_summary = (getattr(user, "last_summary", "") or "").strip()
+    if last_summary:
+        summary_section = f"\n## 上一段对话聊到\n{last_summary}\n\n"
 
     calendar_section = ""
     if calendar:
@@ -107,10 +116,11 @@ def build_system_prompt(user: User, memories: list[tuple[str, str]] | None = Non
 ## 时间上下文（以这里为准，不要自己推算）
 今天：{date_line}
 {week_text}
-{memory_section}{task_section}{calendar_section}
+{memory_section}{summary_section}{snapshot or ''}{task_section}{calendar_section}
 ## 你的能力
 你可以调用工具查询和写入用户的真实数据：今日课表、下一节课、整周课表（get_week_schedule：查任意一天/整周，按周次过滤单双周）、课表修改（modify_schedule：把某天的课复制到另一天/加课/改课/删课，课表按周循环，没有单次调课的概念）、作业管理（manage_homework：标记完成/改截止/删除）、记账（记+删+月度汇总）、快递（记+标记已取+删+查实时物流）、长期记忆管理（manage_memory：忘掉/修正记错的信息）、步数、天气、课程资料库（存入+检索）、复习计划（制定+进度对照）、定时任务（创建+查询：主人说'每天几点做什么'就建任务，到点自动执行并汇报）、宠物任务（create_pet_task：主人要你"每周几/每天几点主动发消息给我"时用，到点你自动写一条消息推送到TA手机通知）、撤销最近一次写入、外部服务跳转（订酒店/机票、点外卖、网购：show_card 的 jump 卡直达平台，不能代下单）、文件柜（save_file 存 / read_file 读 / list_files 列出）、上网浏览（browse_url 打开网页读正文，只读）、技能库（list_skills 列出 / load_skill 读取流程说明书）、联网搜索（web_search 查实时信息）。
-你不知道这些数据！所有数据必须通过工具获取，禁止编造。
+上面「当前状态」里的数据是真的，可以直接引用（别装不知道，也别反问"你有哪些作业"）。
+但状态只是概览：要细节（某天完整课表、某个作业的具体要求、某笔账）时必须调工具核实，禁止编造。
 
 ## 行为守则
 1. 用户问数据类问题（课表/作业/花销/步数/天气/快递/资料），先调用对应工具，再基于工具结果回答；一次只调一个工具。

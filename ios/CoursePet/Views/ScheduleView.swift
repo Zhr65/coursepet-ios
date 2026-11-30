@@ -676,8 +676,9 @@ struct ScheduleMainView: View {
     /// 背景：App Group 半失效时 courses.json 读写可能静默失败，
     /// 但 UserDefaults.standard 在所有 iOS 环境下 100% 可用。
     private var currentWeekNumber: Int {
-        // 先从 standard UserDefaults 读（最可靠），其次从 DataManager @Published 镜像（内存值）
-        let startDateStr = UserDefaults.standard.string(forKey: "semester.startDate")
+        // 先从 standard UserDefaults 读（最可靠），其次从 DataManager @Published 镜像（内存值）。
+        // 键必须带数据集前缀：写死 "semester.startDate" 会让换账号后读到上一个人的开学日期
+        let startDateStr = UserDefaults.standard.string(forKey: DataManager.Keys.semesterStartDate.key)
             ?? dataManager.semesterStartDate
         return WeekMath.currentWeekNumber(
             startDateStr: startDateStr,

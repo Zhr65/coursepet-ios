@@ -62,7 +62,9 @@ enum PetEventNudger {
     }
 
     // MARK: - 发送（本地通知 + Bark 镜像）
-    private static func announce(title: String, body: String) {
+    /// 非 private：主动性引擎（ProactiveEngine）复用同一条发送链路——
+    /// 通知权限、Bark 镜像、前台也弹的逻辑只有这一份，不要各写一套
+    static func announce(title: String, body: String) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body

@@ -100,6 +100,9 @@ enum AuthAPI {
             let pet_name: String
             let login_method: String?
             let is_admin: Bool?
+            // 老服务器不返这两个字段 → Optional 缺失不抛错
+            let user_id: Int?
+            let username: String?
         }
         let raw = try JSONDecoder().decode(Raw.self, from: data)
         return AuthTokens(
@@ -107,7 +110,12 @@ enum AuthAPI {
             refreshToken: raw.refresh_token ?? "",
             petName: raw.pet_name,
             loginMethod: raw.login_method ?? "password",
-            isAdmin: raw.is_admin ?? false
+            isAdmin: raw.is_admin ?? false,
+            // 没有 user_id 时 datasetScope 为 nil → 端侧退回未隔离老路径，
+            // 宁可让数据混着（老服务器），也不能因为拿不到标识就把本地数据清空
+            userId: raw.user_id,
+            username: raw.username,
+            serverHost: AuthStore.host(of: baseURL)
         )
     }
 }

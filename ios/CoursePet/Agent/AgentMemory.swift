@@ -13,12 +13,22 @@ struct AgentMemoryFact: Codable, Equatable {
     var createdAt: Date
     // 以下字段后加，老数据 JSON 缺失时合成解码自动给 nil（decodeIfPresent）
     var kind: String?      // fact/preference/person/promise，nil 视为 fact
-    var source: String?    // auto=端侧自动提炼 / server=服务器镜像同步，nil 视为 auto
+    var source: String?    // auto=端侧自动提炼 / server=服务器镜像同步 / manual=手动加，nil 视为 auto
+    /// 重要度 1~5：模型在提炼时自评，召回排序与淘汰都看它。nil 视为 3（中等）。
+    /// 加这个字段的意义：旧实现里所有记忆权重一样，200 条塞满后淘汰的是"最早记的"，
+    /// 而不是"最不重要的"——结果"主人叫浩哥"这种会被一个月前的临时取件码挤掉。
+    var importance: Int? = nil
+    /// 最近一次被召回注入 system prompt 的时间。衰减层的时间基准（不是创建时间）。
+    var lastHitAt: Date? = nil
+    /// 被召回次数：命中越多说明越常用，重要度跟着涨（封顶 5）
+    var hitCount: Int? = nil
 
     var resolvedKind: String { (kind ?? "fact") }
+    var resolvedImportance: Int { min(5, max(1, importance ?? 3)) }
     var sourceLabel: String {
         switch source {
         case "server": return "服务器同步"
+        case "manual": return "手动添加"
         case "auto": return "聊天里记住的"
         default: return "聊天里记住的"
         }
@@ -26,12 +36,18 @@ struct AgentMemoryFact: Codable, Equatable {
 }
 
 enum AgentMemoryStore {
-    private static let key = "agent.memory.facts"
+    /// 记忆是**用户数据**，必须按数据集隔离：不加前缀的话，换账号后新用户会读到
+    /// 上一个人的全部长期记忆（"主任叫浩哥""在准备考研"），这是最尴尬的一种串数据。
+    private static var key: String { DataManager.scopedKey("agent.memory.facts") }
     private static let maxCount = 200
     private static var cache: [AgentMemoryFact]?
+    /// 缓存属于哪个数据集：切账号后必须整份重读，否则新用户会看到上一个人的记忆
+    private static var cacheScope: String?
 
     static func loadAll() -> [AgentMemoryFact] {
-        if let cache { return cache }
+        let scope = DataManager.activeScope
+        if let cache, cacheScope == scope { return cache }
+        cacheScope = scope
         guard let data = UserDefaults.standard.data(forKey: key),
               let items = try? JSONDecoder().decode([AgentMemoryFact].self, from: data) else {
             cache = []
@@ -41,27 +57,151 @@ enum AgentMemoryStore {
         return items
     }
 
-    /// system prompt 注入用：称呼类 PROFILE 记忆常驻置顶 + 按与 query 的相关性取 top-N
-    /// （哈希嵌入余弦，与服务器 _select_memories 逐位对齐）；query 为空或记忆不多时回退"最近 N 条"。
-    /// PROFILE 常驻原因：用户问"你知道我叫什么吗"与称呼记忆的哈希嵌入相关性弱，纯检索容易漏召回。
+    /// system prompt 注入用：称呼类 PROFILE 记忆常驻置顶 + 其余按加权分数取 top-N。
+    /// 打分 = 0.55 语义相关 + 0.15 重要度 + 0.15 新鲜度 + 0.15 类型权重。
+    /// 旧实现只用哈希嵌入余弦：同义不同词召回为 0（"考研"和"读研"、"高数"和"数学分析"），
+    /// 且所有条目权重一样，"主人叫浩哥"和"上周三吃了黄焖鸡"抢同一个名额。
+    /// PROFILE 常驻原因：用户问"你知道我叫什么吗"与称呼记忆的相关性弱，纯检索容易漏召回。
     static func topEntries(query: String, limit: Int = 8) -> [(kind: String, fact: String)] {
         let items = loadAll()
+        guard !items.isEmpty else { return [] }
         let profile = items.filter { Self.profilePattern.matches(in: $0.fact, range: NSRange($0.fact.startIndex..., in: $0.fact)).count > 0 }
         let rest = items.filter { !profile.contains($0) }
         let slots = max(0, limit - profile.count)
+
         let pickedRest: [AgentMemoryFact]
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty, rest.count > slots {
+        if q.isEmpty {
+            // 没有 query（主动消息生成等场景）：按重要度 × 新鲜度排，别一股脑取最旧的
+            pickedRest = rest
+                .sorted { baseScore($0) > baseScore($1) }
+                .prefix(slots)
+                .map { $0 }
+        } else if rest.count > slots {
             let qv = LocalEmbedder.embed(q)
             pickedRest = rest
-                .map { (item: $0, score: LocalEmbedder.cosine(qv, LocalEmbedder.embed($0.fact))) }
+                .map { (item: $0, score: weightedScore($0, queryVector: qv)) }
                 .sorted { $0.score > $1.score }
                 .prefix(slots)
                 .map { $0.item }
         } else {
-            pickedRest = Array(rest.prefix(slots))
+            pickedRest = rest
         }
-        return (profile + pickedRest).map { ($0.resolvedKind, $0.fact) }
+        let picked = profile + pickedRest
+        markHit(picked)
+        return picked.map { ($0.resolvedKind, $0.fact) }
+    }
+
+    // MARK: - 召回打分（加权混合）
+
+    /// 无 query 时的排序分：重要度为主、新鲜度为辅
+    private static func baseScore(_ item: AgentMemoryFact) -> Double {
+        0.55 * Double(item.resolvedImportance) / 5.0
+            + 0.35 * freshness(item)
+            + 0.10 * kindWeight(item.resolvedKind)
+    }
+
+    /// 有 query 时的排序分（四项加权，权重和为 1.0）
+    private static func weightedScore(_ item: AgentMemoryFact, queryVector: [Float]) -> Double {
+        let semantic = Double(LocalEmbedder.cosine(queryVector, LocalEmbedder.embed(item.fact)))
+         // 余弦在 [0,1]（哈希嵌入非负），负值归零防止旧数据带符号
+        let sem = max(0, min(1, semantic))
+        return 0.55 * sem
+             + 0.15 * Double(item.resolvedImportance) / 5.0
+             + 0.15 * freshness(item)
+             + 0.15 * kindWeight(item.resolvedKind)
+    }
+
+    /// 类型权重：偏好和人都比普通事实更该被想起来；承诺次之
+    private static func kindWeight(_ kind: String) -> Double {
+        switch kind {
+        case "preference": return 1.0
+        case "person":     return 1.0
+        case "promise":    return 0.85
+        default:           return 0.7
+        }
+    }
+
+    /// 新鲜度：以"最近被召回"为基准做指数衰减，半衰期 60 天。
+    /// 用 lastHitAt 而不是 createdAt——一条半年没提但每次都被召回的偏好，
+    /// 不该因为"记得早"被判成过时。
+    private static func freshness(_ item: AgentMemoryFact) -> Double {
+        let base = item.lastHitAt ?? item.createdAt
+        let days = max(0, Date().timeIntervalSince(base) / 86_400)
+        return pow(0.5, days / 60.0)
+    }
+
+    // MARK: - 命中回写（衰减层的正向信号）
+
+    private static var lastHitWriteAt: Date?
+
+    /// 被召回 = 有用。更新 lastHitAt / hitCount，每累计 3 次抬一档重要度（封顶 5）。
+    /// 写盘节流 1 小时：衰减精度按天算，每轮都写 UserDefaults 纯属浪费。
+    private static func markHit(_ picked: [AgentMemoryFact]) {
+        guard !picked.isEmpty else { return }
+        if let t = lastHitWriteAt, Date().timeIntervalSince(t) < 3600 { return }
+        var items = loadAll()
+        let hitKeys = Set(picked.map { $0.fact })
+        var changed = false
+        // 用 for + guard 而不是 for-where：where 子句里读 items、循环体里写 items，
+        // 会被独占访问检查判成重叠访问（编译期报错），拆成两步就不会
+        for i in items.indices {
+            guard hitKeys.contains(items[i].fact), items[i].source != "server" else { continue }
+            items[i].lastHitAt = Date()
+            let count = (items[i].hitCount ?? 0) + 1
+            items[i].hitCount = count
+            // 每 5 次命中抬一档：抬太快（比如 3 次）会让常用条目两三天就顶到 5 分，
+            // 衰减层失去区分度
+            if count % 5 == 0 {
+                items[i].importance = min(5, items[i].resolvedImportance + 1)
+            }
+            changed = true
+        }
+        if changed {
+            persist(items)
+            lastHitWriteAt = Date()
+        }
+    }
+
+    // MARK: - 衰减与淘汰（衰减层）
+
+    /// 每天最多跑一次：
+    ///   1. 180 天没被召回且重要度 ≤ 2 → 直接删（"上周三吃了黄焖鸡"这种本来就该忘）
+    ///   2. 90 天没被召回 → 重要度 -1（下限 1），让它在排序里慢慢沉底
+    /// 淘汰按"没被用"判而不是按"记得早"判——旧实现 FIFO 满了就删最早的，
+    /// 结果最该留的身份类记忆会被临时信息挤掉。
+    static func decayIfNeeded() {
+        let stampKey = DataManager.scopedKey("agent.memory.lastDecay")
+        let ud = UserDefaults.standard
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd"
+        let today = f.string(from: Date())
+        guard ud.string(forKey: stampKey) != today else { return }
+        ud.set(today, forKey: stampKey)
+
+        let items = loadAll()
+        guard !items.isEmpty else { return }
+        let now = Date()
+        var kept: [AgentMemoryFact] = []
+        kept.reserveCapacity(items.count)
+        for var item in items {
+            // 手动添加和服务器镜像不由端侧衰减决定（用户主动加的不能自己消失）
+            if item.source == "manual" || item.source == "server" {
+                kept.append(item)
+                continue
+            }
+            let base = item.lastHitAt ?? item.createdAt
+            let days = now.timeIntervalSince(base) / 86_400
+            if days > 180 && item.resolvedImportance <= 2 { continue }
+            if days > 90 && item.resolvedImportance > 1 {
+                item.importance = item.resolvedImportance - 1
+            }
+            kept.append(item)
+        }
+        if kept.count != items.count {
+            print("[AgentMemory] 衰减淘汰 \(items.count - kept.count) 条，剩余 \(kept.count) 条")
+        }
+        persist(kept)
     }
 
     // MARK: 确定性称呼捕获（与服务器 _capture_directive_memories 逐字对齐）
@@ -117,15 +257,41 @@ enum AgentMemoryStore {
 
     /// 记住一批事实（自动提炼入口：去重、长度过滤、FIFO 上限）
     static func remember(_ facts: [String]) {
+        remember(facts.map { ExtractedFact(content: $0, kind: nil, importance: nil) })
+    }
+
+    /// 提炼产物（带类型与重要度）
+    struct ExtractedFact {
+        var content: String
+        var kind: String?
+        var importance: Int?
+    }
+
+    /// 记住一批带元信息的事实：去重、长度过滤、上限淘汰
+    static func remember(_ facts: [ExtractedFact]) {
         var items = loadAll()
         for raw in facts {
-            let fact = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fact = raw.content.trimmingCharacters(in: .whitespacesAndNewlines)
             guard fact.count >= 4, fact.count <= 120 else { continue }  // 太短是噪声，太长是复制粘贴
             if items.contains(where: { $0.fact == fact }) { continue }  // 完全相同跳过
-            items.insert(AgentMemoryFact(fact: fact, createdAt: Date(), kind: nil, source: "auto"), at: 0)
+            items.insert(AgentMemoryFact(
+                fact: fact, createdAt: Date(),
+                kind: raw.kind, source: "auto",
+                importance: raw.importance.map { min(5, max(1, $0)) }
+            ), at: 0)
         }
         guard items != loadAll() else { return }
-        if items.count > maxCount { items = Array(items.prefix(maxCount)) }
+        if items.count > maxCount {
+            // 满了不按"最早"淘汰，按"重要度 + 新鲜度"最低的淘汰：
+            // 否则身份类记忆会被一个月前的临时信息挤掉
+            items.sort { lhs, rhs in
+                if lhs.resolvedImportance != rhs.resolvedImportance {
+                    return lhs.resolvedImportance > rhs.resolvedImportance
+                }
+                return lhs.createdAt > rhs.createdAt
+            }
+            items = Array(items.prefix(maxCount))
+        }
         persist(items)
     }
 
@@ -201,13 +367,28 @@ enum AgentMemoryStore {
     }
 
     // MARK: 每轮对话后的提取入口（sendOnDevice 最终回答后调用）
-    /// 提取降频计数：每轮都调小 LLM 是免费档限流的主要放大器之一，
-    /// 改为每 3 轮提取一次（内存计数，重启归零无碍——少提一轮不丢关键事实）
-    private static var roundCounter = 0
+    /// 待提炼的对话轮次（内存队列）。
+    /// 旧实现每 3 轮只看"最后一轮"——中间两轮的信息永久丢失；而且跨轮才浮现的事实
+    /// （先说在考公、再说家里催、最后说决定考研），单看每句都像闲聊，合起来才是重要信息。
+    /// 改成攒 3 轮一次性总结，模型看到的是整段对话。
+    private static var pendingTurns: [(user: String, answer: String)] = []
+    private static let windowTurns = 3
+
+    /// 最近一段对话的一句话摘要（注入 prompt 用，让"上次聊到哪"不断线）。
+    /// 单独存、不混进记忆列表——摘要不是"关于主人的事实"，混进去会污染召回。
+    static var lastConversationSummary: String {
+        UserDefaults.standard.string(forKey: DataManager.scopedKey("agent.memory.lastSummary")) ?? ""
+    }
 
     static func maybeExtractFrom(lastUser: String, lastAnswer: String) async {
-        roundCounter += 1
-        guard roundCounter % 3 == 1 else { return }   // 第 1、4、7…轮才提取
+        pendingTurns.append((lastUser, lastAnswer))
+        guard pendingTurns.count >= windowTurns else { return }
+        let batch = pendingTurns
+        pendingTurns.removeAll()
+        await extract(from: batch)
+    }
+
+    private static func extract(from turns: [(user: String, answer: String)]) async {
         let config = AgentConfigStore.load()
         guard config.isConfigured else { return }
         let existing = loadAll().prefix(30).map { $0.fact }
@@ -215,14 +396,28 @@ enum AgentMemoryStore {
         let system = """
         你从一段校园助手对话里维护主人的长期记忆（分四类：fact 事实 / preference 偏好 / person 重要的人 / promise 承诺）。
         对照已知记忆，只输出一个 JSON 对象，不要输出任何其他内容：
-        {"add":[{"kind":"fact","content":"一句话新记忆"}],"update":[{"old":"要修改的旧记忆原文","kind":"fact","content":"修改后的一句话"}],"forget":["要删除的旧记忆原文"]}
-        规则：闲聊客套不记；add 最多 2 条；信息没变化就输出 {"add":[],"update":[],"forget":[]}；禁止编造；content 一句话不超过 60 字。
+        {"summary":"这段对话一句话概括（≤40字）","add":[{"kind":"fact","importance":3,"content":"一句话新记忆"}],"update":[{"old":"要修改的旧记忆原文","kind":"fact","importance":3,"content":"修改后的一句话"}],"forget":["要删除的旧记忆原文"]}
+        规则：
+        - 闲聊客套不记；课表/作业/天气/快递这类工具查得到的数据不记（它们不是"关于主人"的事实，是可变状态）
+        - importance 打分：5=身份或长期目标（姓名、专业、考研/考公/就业决定）；4=稳定偏好或重要的人；3=一般事实；2=短期状态（这周在赶论文）；1=一次性临时信息（取件码、临时电话）
+        - add 最多 3 条；信息没变化就输出 {"summary":"...","add":[],"update":[],"forget":[]}；禁止编造；content 一句话不超过 60 字
         """
-        let user = "已知记忆：\n\(existingText)\n\n本轮对话：\n用户说：\(String(lastUser.prefix(500)))\n宠物回复：\(String(lastAnswer.prefix(400)))"
-        guard let answer = try? await LiteLLM.complete(system: system, user: user, config: config, maxTokens: 400) else { return }
+        let transcript = turns.enumerated().map { idx, t in
+            "第\(idx + 1)轮\n用户：\(String(t.user.prefix(400)))\n宠物：\(String(t.answer.prefix(300)))"
+        }.joined(separator: "\n\n")
+        let user = "已知记忆：\n\(existingText)\n\n这一段对话（共 \(turns.count) 轮）：\n\(transcript)"
+        guard let answer = try? await LiteLLM.complete(system: system, user: user, config: config, maxTokens: 600) else { return }
         guard let start = answer.firstIndex(of: "{"), let end = answer.lastIndex(of: "}"), start < end,
               let data = answer[start...end].data(using: .utf8),
               let diff = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+
+        // 摘要落盘（注入"最近聊过"，让跨会话有连续性）
+        if let summary = diff["summary"] as? String {
+            let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed.count <= 60 {
+                UserDefaults.standard.set(trimmed, forKey: DataManager.scopedKey("agent.memory.lastSummary"))
+            }
+        }
 
         // update：原地改；forget：直接删（本地存储不需要 superseded 软删链）
         var items = loadAll()
@@ -237,6 +432,9 @@ enum AgentMemoryStore {
             if let idx = indexOfOld(old), content.count >= 4, content.count <= 180, !existingTexts.contains(content) {
                 items[idx].fact = content
                 if let k = item["kind"] as? String { items[idx].kind = k }
+                if let imp = item["importance"] as? Int {
+                    items[idx].importance = min(5, max(1, imp))
+                }
             }
         }
         for old in diff["forget"] as? [String] ?? [] {
@@ -245,8 +443,13 @@ enum AgentMemoryStore {
             }
         }
         persist(items)
-        // add：走 remember 的去重/长度/上限逻辑
-        let adds = (diff["add"] as? [[String: Any]] ?? []).compactMap { $0["content"] as? String }
+        // add：走 remember 的去重/长度/上限逻辑，带上类型与重要度
+        let adds: [ExtractedFact] = (diff["add"] as? [[String: Any]] ?? []).compactMap { item in
+            guard let content = item["content"] as? String else { return nil }
+            return ExtractedFact(content: content,
+                                 kind: item["kind"] as? String,
+                                 importance: item["importance"] as? Int)
+        }
         if !adds.isEmpty { remember(adds) }
     }
 }

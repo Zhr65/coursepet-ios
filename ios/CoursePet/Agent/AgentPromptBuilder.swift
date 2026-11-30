@@ -21,6 +21,15 @@ enum AgentPromptBuilder {
         let memoryEntries = AgentMemoryStore.topEntries(query: query)
         let memorySection = renderMemorySection(memoryEntries)
 
+        // 当前状态快照（课表/作业/账本/快递）：零成本的"它知道你现在的处境"，
+        // 也是主动性的前提——不知道你今天三节课，就不可能说出"今天别熬夜"
+        let snapshotSection = StateSnapshot.text(dataManager: dataManager)
+
+        // 上一段对话的一句话摘要：跨会话连续感（"上次不是说在准备考研吗"）。
+        // 只有一句，不占预算；空串时整段省略
+        let lastSummary = AgentMemoryStore.lastConversationSummary
+        let summarySection = lastSummary.isEmpty ? "" : "\n## 上一段对话聊到\n\(lastSummary)\n\n"
+
         // 端侧日历只读注入：今天系统日历的日程（未授权/无日程为空串，绝不弹窗）
         let calendarText = EventKitManager.todayEventsText()
         let calendarSection = calendarText.isEmpty ? "" : """
@@ -50,10 +59,12 @@ enum AgentPromptBuilder {
         \(soulSection)## 时间上下文（以这里为准，不要自己推算）
         今天：\(Self.dateLine())
         \(weekText)
-        \(memorySection)\(calendarSection)
+        \(memorySection)\(summarySection)\(snapshotSection)\(calendarSection)
         ## 你的能力
         你可以调用工具查询和写入用户的真实数据：今日课表、下一节课、整周课表（get_week_schedule：查任意一天/整周，按周次过滤单双周）、课表修改（modify_schedule：把某天的课复制到另一天/加课/改课/删课，课表按周循环，没有单次调课的概念）、作业管理（manage_homework：标记完成/取消完成/改截止/删除）、记账（记+删 manage_ledger+月度汇总）、快递（记+标记已取+删 manage_parcel+查实时物流 get_parcel_status）、长期记忆（记 remember_this+忘掉/修正 manage_memory）、步数、天气、课程资料库（存+搜）、定时提醒任务（创建+取消 manage_reminder+查询）、系统日历日程（查）、外部服务跳转卡（订酒店/点外卖/网购，不能代下单）。
-        你不知道这些数据！所有数据必须通过工具获取，禁止编造。凡是涉及 App 里可能存过的信息（快递、作业、账单、笔记），哪怕你觉得对话里聊过，也必须先调工具核实。
+        上面「当前状态」里的数据是真的，可以直接引用（别装不知道，也别反问"你有哪些作业"）。
+        但状态只是概览：要细节（某天的完整课表、某个作业的具体要求、某笔账）时必须调工具核实，
+        禁止编造。凡是涉及 App 里可能存过的信息（快递、作业、账单、笔记），哪怕对话里聊过也要查。
 
         ## 行为守则
         1. 用户问数据类问题（课表/作业/花销/步数/天气/快递/日历/资料），先调用对应工具，再基于工具结果回答；一次只调一个工具。快递类问题分两种：问"我有什么快递/有没有快递/取件码多少"（查 App 里记的）→ get_parcels；问"快递到哪了/物流"→ get_parcel_status。

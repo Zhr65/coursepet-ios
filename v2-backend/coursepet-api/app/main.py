@@ -77,6 +77,12 @@ def on_startup() -> None:
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS refresh_expire_at TIMESTAMP NULL"))
         # 管理员标记：默认 false，env ADMIN_USERNAME 配置的账号在启动时种入后置 true
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN DEFAULT FALSE"))
+        # 最近一段对话的一句话摘要（记忆提炼时顺带写）：注入 system prompt 让跨会话有连续感。
+        # 不放进 memory_entries 是因为摘要不是"关于主人的事实"，混进去会污染召回。
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_summary VARCHAR(120) DEFAULT ''"))
+        # 记忆命中时间：衰减层的时间基准（不是创建时间）。
+        # 一条半年没提但每次都被召回的偏好，不该因为"记得早"被判成过时。
+        conn.execute(text("ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS last_hit_at TIMESTAMP NULL"))
 
     # 首次启动种管理员：env 给的 ADMIN_USERNAME 不存在则创建（临时密码写日志），
     # 已存在则把 is_admin 置 true（保证 env 是单一事实源；不处理 → 改 env 没用）
@@ -130,6 +136,10 @@ def _issue_tokens(user: User, db: Session) -> TokenOut:
         pet_name=user.pet_name,
         login_method=user.login_method or "password",
         is_admin=bool(user.is_admin),
+        # 端侧按 user_id 分数据集（本地目录/键前缀）；username 只用于界面展示，
+        # 不用它做隔离键——用户名可改、也可能恰好和别人重名（虽然唯一约束挡了）
+        user_id=user.id,
+        username=user.username,
     )
 
 

@@ -15,8 +15,38 @@ class DataManager: ObservableObject {
 
     // UserDefaults suite 名称
     private var userDefaults: UserDefaults?
-    // App Group 容器目录（存放 courses.json）
-    private var containerDirectory: URL?
+
+    /// 数据集隔离键的落盘位置：主 App 登录后写、Widget/扩展进程读。
+    /// Widget 没有登录流程，只能靠这个键找到"当前是谁的数据"，不能自己算 scope。
+    static let scopeKey = "dataset.activeScope"
+
+    /// 当前数据集键（nil = 未登录 / 升级前，继续读写老路径、不迁不删）
+    private(set) var datasetScope: String?
+
+    /// 当前生效的数据集键的静态镜像：让 `Keys.key` 这类静态上下文能读到，
+    /// 同时避开"init 期间通过 shared 访问自身"造成的单例重入死锁
+    /// （DataManager.shared 在 init 完成前仍是未初始化状态）。
+    static var activeScope: String?
+
+    /// App Group Documents 原始路径（各账号目录的父目录）
+    private var baseDirectory: URL?
+
+    /// 实际数据目录：未登录 = 原始路径；登录后 = <base>/users/<scope>/
+    /// 原属性名保留（18 处调用点不动），只把存储属性换成计算属性。
+    var containerDirectory: URL? {
+        guard let base = baseDirectory else { return nil }
+        guard let scope = datasetScope else { return base }
+        return base.appendingPathComponent("users", isDirectory: true)
+            .appendingPathComponent(scope, isDirectory: true)
+    }
+
+    /// UserDefaults 键按数据集加前缀（未登录不加，兼容旧数据）。
+    /// 用 "/" 分隔而不是 "."：和原有 key 的点号风格区分开，肉眼一眼能看出是前缀。
+    static func scopedKey(_ raw: String) -> String {
+        guard let scope = activeScope else { return raw }
+        return "\(scope)/\(raw)"
+    }
+
     /// 允许"空课表覆盖磁盘"的开关：只有用户显式清空课程时才打开。
     /// 未打开时空覆盖会被 saveState 拦下——防解码失败的空内存状态抹掉磁盘上完好的课表。
     private var allowEmptyWrite = false
@@ -78,21 +108,31 @@ class DataManager: ObservableObject {
     /// 初始化：解析存储位置（App Group 优先，不可用时自动降级本地沙盒，数据不丢失）
     private init() {
         if let container = StorageLocation.containerURL {
-            containerDirectory = container.appendingPathComponent("Documents")
+            baseDirectory = container.appendingPathComponent("Documents")
             userDefaults = UserDefaults(suiteName: DataManager.appGroupID)
             print("[DataManager] ✅ App Group 共享存储：\(container.path)")
         } else {
             // 免费签名等场景 App Group 权限无效：降级到本地沙盒，
             // 旧实现此时静默放弃持久化（杀后台数据全丢）
-            containerDirectory = StorageLocation.documentsDirectory
+            baseDirectory = StorageLocation.documentsDirectory
             userDefaults = StorageLocation.defaults
-            print("[DataManager] ⚠️ App Group 不可用，降级本地存储：\(containerDirectory?.path ?? "")")
+            print("[DataManager] ⚠️ App Group 不可用，降级本地存储：\(baseDirectory?.path ?? "")")
         }
-        // 冷启动时从磁盘加载 @Published 镜像属性，避免首帧显示默认值
+        // 恢复上次的数据集（Widget/扩展进程没有登录流程，只能靠这个键定位用户数据；
+        // 必须在下面的读盘之前设置，否则会先按老路径读一遍再切，多一次无用 IO）
+        if let saved = StorageLocation.defaults.string(forKey: Self.scopeKey), !saved.isEmpty {
+            datasetScope = saved
+            DataManager.activeScope = saved
+            print("[DataManager] 数据集：\(saved)")
+        }
+        reloadAll()
+    }
+
+    /// 从磁盘重新加载全部 @Published 镜像属性（init 与 switchDataset 共用）。
+    /// 抽出来是为了避免"切换数据集"时把这段逻辑复制一遍又走偏。
+    private func reloadAll() {
         syncPublished(from: loadState())
-        // 加载作业待办列表（独立 JSON 文件）
         homeworks = loadHomeworks()
-        // 加载快递与记账列表（loadList 内部解码 [T]，这里传元素类型而非数组类型）
         parcels = loadList("parcels.json", ParcelItem.self)
         // 快递超期自动清理：超过 15 天的快递无论取没取都删掉（避免列表越堆越长）
         let (cleaned, didExpire) = cleanupExpiredParcels(parcels)
@@ -102,8 +142,51 @@ class DataManager: ObservableObject {
         }
         ledgerEntries = loadList("ledger.json", LedgerEntry.self)
         // 加载宠物等级与经验（UserDefaults 独立持久化；缺键时 integer 返回 0，需兜底）
-        petLevel = (userDefaults?.object(forKey: Keys.petLevel.rawValue) as? Int) ?? 1
-        petExp = (userDefaults?.object(forKey: Keys.petExp.rawValue) as? Int) ?? 0
+        petLevel = (userDefaults?.object(forKey: Keys.petLevel.key) as? Int) ?? 1
+        petExp = (userDefaults?.object(forKey: Keys.petExp.key) as? Int) ?? 0
+    }
+
+    // MARK: - 数据集切换（登录/登出时调用）
+
+    /// 切到指定账号的数据集；scope = nil 表示未登录（回到老路径）。
+    /// 只切指针、不删文件：同一台手机换回原账号，数据原样还在。
+    /// 首次从"未登录"切到某账号时，把老路径的数据复制一份过去（升级迁移），
+    /// 老路径保持不动——回滚旧版本仍然能读到数据。
+    func switchDataset(scope: String?) {
+        guard scope != datasetScope else { return }
+        let previous = datasetScope
+        datasetScope = scope
+        DataManager.activeScope = scope
+        if let scope, !scope.isEmpty {
+            StorageLocation.defaults.set(scope, forKey: Self.scopeKey)
+        } else {
+            StorageLocation.defaults.removeObject(forKey: Self.scopeKey)
+        }
+        migrateLegacyDataIfNeeded(from: previous, to: scope)
+        reloadAll()
+        print("[DataManager] 切换数据集：\(previous ?? "未登录") → \(scope ?? "未登录")")
+    }
+
+    /// 升级迁移：老用户第一次登录时，老路径（未隔离）里的课表/作业/账本/快递
+    /// 复制到新数据集目录（目标已存在则跳过，绝不覆盖）。
+    /// 只在 previous == nil 时做一次，之后各账号互不影响。
+    private func migrateLegacyDataIfNeeded(from previous: String?, to scope: String?) {
+        guard previous == nil, let scope, !scope.isEmpty, let base = baseDirectory else { return }
+        let fm = FileManager.default
+        let target = base.appendingPathComponent("users", isDirectory: true)
+            .appendingPathComponent(scope, isDirectory: true)
+        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        let names = ["courses.json", "homeworks.json", "parcels.json", "ledger.json"]
+        var copied = 0
+        for name in names {
+            let src = base.appendingPathComponent(name)
+            let dst = target.appendingPathComponent(name)
+            guard fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) else { continue }
+            if (try? fm.copyItem(at: src, to: dst)) != nil { copied += 1 }
+        }
+        if copied > 0 {
+            print("[DataManager] 首次登录迁移 \(copied) 个本地数据文件到 \(scope)")
+        }
     }
 
     // MARK: - 应用状态
@@ -199,9 +282,9 @@ class DataManager: ObservableObject {
         // 双存储互备：JSON 里开学日期为空但 UserDefaults 有值时兜底恢复
         //（saveState 每次都同步写 UserDefaults，防 JSON 链路丢值导致课表永远第 1 周）
         if merged.semester.startDate.isEmpty {
-            if let saved = userDefaults?.string(forKey: Keys.semesterStartDate.rawValue), !saved.isEmpty {
+            if let saved = userDefaults?.string(forKey: Keys.semesterStartDate.key), !saved.isEmpty {
                 merged.semester.startDate = saved
-            } else if let std = UserDefaults.standard.string(forKey: Keys.semesterStartDate.rawValue),
+            } else if let std = UserDefaults.standard.string(forKey: Keys.semesterStartDate.key),
                       !std.isEmpty {
                 // suite 静默丢键时从 standard 双写兜底救回
                 merged.semester.startDate = std
@@ -329,15 +412,15 @@ class DataManager: ObservableObject {
 
     private func markCoursesClearedByUser() {
         let ts = Date().timeIntervalSince1970
-        userDefaults?.set(ts, forKey: Keys.coursesClearedAt.rawValue)
-        UserDefaults.standard.set(ts, forKey: Keys.coursesClearedAt.rawValue)
+        userDefaults?.set(ts, forKey: Keys.coursesClearedAt.key)
+        UserDefaults.standard.set(ts, forKey: Keys.coursesClearedAt.key)
     }
 
     /// 用户最近是否主动清空过课表（7 天窗口）：是则冷启动不要自动从服务器恢复。
     /// 窗口不宜长——清空过一周后若真丢数据，自动恢复应当生效。
     var userClearedCoursesRecently: Bool {
-        let ts = userDefaults?.double(forKey: Keys.coursesClearedAt.rawValue)
-            ?? UserDefaults.standard.double(forKey: Keys.coursesClearedAt.rawValue)
+        let ts = userDefaults?.double(forKey: Keys.coursesClearedAt.key)
+            ?? UserDefaults.standard.double(forKey: Keys.coursesClearedAt.key)
         guard ts > 0 else { return false }
         return Date().timeIntervalSince1970 - ts < 7 * 86400
     }
@@ -345,8 +428,8 @@ class DataManager: ObservableObject {
     /// 课表重新有数据了 → 撤销"主动清空"标记（下次丢数据仍能自动恢复）
     private func clearCoursesClearedMarkIfNeeded() {
         guard !courses.isEmpty else { return }
-        userDefaults?.removeObject(forKey: Keys.coursesClearedAt.rawValue)
-        UserDefaults.standard.removeObject(forKey: Keys.coursesClearedAt.rawValue)
+        userDefaults?.removeObject(forKey: Keys.coursesClearedAt.key)
+        UserDefaults.standard.removeObject(forKey: Keys.coursesClearedAt.key)
     }
 
     /// 从服务器恢复课表：把服务器返回的课程合并回本地（按 名称+星期+开始时间 去重，避免重复），
@@ -506,8 +589,8 @@ class DataManager: ObservableObject {
     func reloadAll() {
         syncPublished(from: loadState())
         homeworks = loadHomeworks()
-        petLevel = (userDefaults?.object(forKey: Keys.petLevel.rawValue) as? Int) ?? 1
-        petExp = (userDefaults?.object(forKey: Keys.petExp.rawValue) as? Int) ?? 0
+        petLevel = (userDefaults?.object(forKey: Keys.petLevel.key) as? Int) ?? 1
+        petExp = (userDefaults?.object(forKey: Keys.petExp.key) as? Int) ?? 0
     }
 
     // MARK: - @Published 镜像同步
@@ -560,44 +643,49 @@ class DataManager: ObservableObject {
         /// 冷启动自愈靠它判断"本地空是用户主动清的"还是"数据被人为丢了"——
         /// 否则用户清了课表、重启 App 又被服务器自动恢复回来，等于清不掉。
         case coursesClearedAt = "courses.lastClearedAt"
+
+        /// 实际落盘键：带数据集前缀（未登录时等于 rawValue）。
+        /// 全文件统一走这个而不是 .rawValue——.rawValue 只是模板，直接用会让
+        /// 换账号后读到上一个人的开学日期/宠物名/等级。
+        var key: String { DataManager.scopedKey(rawValue) }
     }
 
     // MARK: - 便捷读写
     func getSemesterStartDate() -> String? {
-        return userDefaults?.string(forKey: Keys.semesterStartDate.rawValue)
+        return userDefaults?.string(forKey: Keys.semesterStartDate.key)
     }
     func setSemesterStartDate(_ date: String?) {
-        userDefaults?.set(date, forKey: Keys.semesterStartDate.rawValue)
+        userDefaults?.set(date, forKey: Keys.semesterStartDate.key)
     }
 
     func getPetMood() -> Int {
-        return userDefaults?.integer(forKey: Keys.petMood.rawValue) ?? 70
+        return userDefaults?.integer(forKey: Keys.petMood.key) ?? 70
     }
     func setPetMood(_ mood: Int) {
-        userDefaults?.set(mood, forKey: Keys.petMood.rawValue)
+        userDefaults?.set(mood, forKey: Keys.petMood.key)
     }
 
     func getPetFood() -> Int {
-        return userDefaults?.integer(forKey: Keys.petFood.rawValue) ?? 5
+        return userDefaults?.integer(forKey: Keys.petFood.key) ?? 5
     }
     func setPetFood(_ food: Int) {
-        userDefaults?.set(food, forKey: Keys.petFood.rawValue)
+        userDefaults?.set(food, forKey: Keys.petFood.key)
     }
 
     func getAnimSpeed() -> AppSettings.AnimSpeed {
-        guard let raw = userDefaults?.string(forKey: Keys.animSpeed.rawValue) else { return .mid }
+        guard let raw = userDefaults?.string(forKey: Keys.animSpeed.key) else { return .mid }
         return AppSettings.AnimSpeed(rawValue: raw) ?? .mid
     }
     func setAnimSpeed(_ speed: AppSettings.AnimSpeed) {
-        userDefaults?.set(speed.rawValue, forKey: Keys.animSpeed.rawValue)
+        userDefaults?.set(speed.rawValue, forKey: Keys.animSpeed.key)
     }
 
     func getCharId() -> String {
-        return userDefaults?.string(forKey: Keys.charId.rawValue) ?? "char1"
+        return userDefaults?.string(forKey: Keys.charId.key) ?? "char1"
     }
     func setCharId(_ id: String) {
         charId = id   // 同时更新 @Published 属性（触发 SwiftUI 刷新）
-        userDefaults?.set(id, forKey: Keys.charId.rawValue)
+        userDefaults?.set(id, forKey: Keys.charId.key)
     }
 
     /// 是否深色模式（读取 @Published 属性，变化时自动刷新依赖它的视图）
@@ -606,24 +694,24 @@ class DataManager: ObservableObject {
     }
     func setDarkMode(_ on: Bool) {
         darkMode = on
-        userDefaults?.set(on, forKey: Keys.darkMode.rawValue)
+        userDefaults?.set(on, forKey: Keys.darkMode.key)
     }
 
     // MARK: - 每日签到（连续天数跨天判断由调用方用 Calendar.isDate 完成）
     /// 最近一次签到的日期；从未签到返回 nil
     func getLastCheckInDate() -> Date? {
-        let timestamp = userDefaults?.double(forKey: Keys.lastCheckInTimestamp.rawValue) ?? 0
+        let timestamp = userDefaults?.double(forKey: Keys.lastCheckInTimestamp.key) ?? 0
         return timestamp > 0 ? Date(timeIntervalSince1970: timestamp) : nil
     }
     func setLastCheckInDate(_ date: Date) {
-        userDefaults?.set(date.timeIntervalSince1970, forKey: Keys.lastCheckInTimestamp.rawValue)
+        userDefaults?.set(date.timeIntervalSince1970, forKey: Keys.lastCheckInTimestamp.key)
     }
     /// 已连续签到天数
     func getCheckInStreak() -> Int {
-        return userDefaults?.integer(forKey: Keys.checkInStreak.rawValue) ?? 0
+        return userDefaults?.integer(forKey: Keys.checkInStreak.key) ?? 0
     }
     func setCheckInStreak(_ days: Int) {
-        userDefaults?.set(days, forKey: Keys.checkInStreak.rawValue)
+        userDefaults?.set(days, forKey: Keys.checkInStreak.key)
     }
 
     // MARK: - 等级 / 经验
@@ -644,8 +732,8 @@ class DataManager: ObservableObject {
 
     /// 持久化等级与经验到 UserDefaults
     private func persistLevelExp() {
-        userDefaults?.set(petLevel, forKey: Keys.petLevel.rawValue)
-        userDefaults?.set(petExp, forKey: Keys.petExp.rawValue)
+        userDefaults?.set(petLevel, forKey: Keys.petLevel.key)
+        userDefaults?.set(petExp, forKey: Keys.petExp.key)
     }
 
     /// 重置宠物等级与经验（清空全部数据时用）
@@ -658,37 +746,37 @@ class DataManager: ObservableObject {
     // MARK: - 每日专注记录（FeedView 每日任务与 FocusView 联动）
     /// 最近一次完成专注的日期；从未完成返回 nil
     func getLastFocusDate() -> Date? {
-        let timestamp = userDefaults?.double(forKey: Keys.lastFocusDate.rawValue) ?? 0
+        let timestamp = userDefaults?.double(forKey: Keys.lastFocusDate.key) ?? 0
         return timestamp > 0 ? Date(timeIntervalSince1970: timestamp) : nil
     }
     func setLastFocusDate(_ date: Date) {
-        userDefaults?.set(date.timeIntervalSince1970, forKey: Keys.lastFocusDate.rawValue)
+        userDefaults?.set(date.timeIntervalSince1970, forKey: Keys.lastFocusDate.key)
     }
 
     // MARK: - 背景主题
     /// 当前背景主题名称（预设："默认灰"、"晨雾蓝"、"樱花粉"、"薄荷绿"、"暖阳橙"）
     func getBackgroundColorName() -> String {
-        return userDefaults?.string(forKey: Keys.backgroundColorName.rawValue) ?? "默认灰"
+        return userDefaults?.string(forKey: Keys.backgroundColorName.key) ?? "默认灰"
     }
     func setBackgroundColorName(_ name: String) {
         backgroundColorName = name
-        userDefaults?.set(name, forKey: Keys.backgroundColorName.rawValue)
+        userDefaults?.set(name, forKey: Keys.backgroundColorName.key)
     }
 
     /// 读取当前宠物动作（由状态机或手动操作更新，供 Widget/Activity 读取）
     func getCurrentAction() -> String {
-        return userDefaults?.string(forKey: Keys.currentAction.rawValue) ?? "idle"
+        return userDefaults?.string(forKey: Keys.currentAction.key) ?? "idle"
     }
     func setCurrentAction(_ action: String) {
-        userDefaults?.set(action, forKey: Keys.currentAction.rawValue)
+        userDefaults?.set(action, forKey: Keys.currentAction.key)
     }
 
     /// 读取当前宠物气泡
     func getBubbleText() -> String {
-        return userDefaults?.string(forKey: Keys.bubbleText.rawValue) ?? ""
+        return userDefaults?.string(forKey: Keys.bubbleText.key) ?? ""
     }
     func setBubbleText(_ text: String) {
-        userDefaults?.set(text, forKey: Keys.bubbleText.rawValue)
+        userDefaults?.set(text, forKey: Keys.bubbleText.key)
     }
 
     // MARK: - 作业待办
@@ -869,23 +957,23 @@ class DataManager: ObservableObject {
     }
 
     private func syncUserDefaults(from state: AppState) {
-        userDefaults?.set(state.semester.startDate, forKey: Keys.semesterStartDate.rawValue)
-        userDefaults?.set(state.pet.mood, forKey: Keys.petMood.rawValue)
-        userDefaults?.set(state.pet.food, forKey: Keys.petFood.rawValue)
-        userDefaults?.set(state.pet.name, forKey: Keys.petName.rawValue)
-        userDefaults?.set(state.settings.animSpeed.rawValue, forKey: Keys.animSpeed.rawValue)
-        userDefaults?.set(state.settings.charId, forKey: Keys.charId.rawValue)
-        userDefaults?.set(state.settings.darkMode, forKey: Keys.darkMode.rawValue)
-        userDefaults?.set(state.settings.simLowBattery, forKey: Keys.simLowBattery.rawValue)
-        userDefaults?.set(state.settings.simCharging, forKey: Keys.simCharging.rawValue)
-        userDefaults?.set(state.settings.simMusic, forKey: Keys.simMusic.rawValue)
-        userDefaults?.set(state.pet.currentAction, forKey: Keys.currentAction.rawValue)
-        userDefaults?.set(state.pet.bubbleText, forKey: Keys.bubbleText.rawValue)
-        userDefaults?.set(state.settings.reminderEnabled, forKey: Keys.reminderEnabled.rawValue)
+        userDefaults?.set(state.semester.startDate, forKey: Keys.semesterStartDate.key)
+        userDefaults?.set(state.pet.mood, forKey: Keys.petMood.key)
+        userDefaults?.set(state.pet.food, forKey: Keys.petFood.key)
+        userDefaults?.set(state.pet.name, forKey: Keys.petName.key)
+        userDefaults?.set(state.settings.animSpeed.rawValue, forKey: Keys.animSpeed.key)
+        userDefaults?.set(state.settings.charId, forKey: Keys.charId.key)
+        userDefaults?.set(state.settings.darkMode, forKey: Keys.darkMode.key)
+        userDefaults?.set(state.settings.simLowBattery, forKey: Keys.simLowBattery.key)
+        userDefaults?.set(state.settings.simCharging, forKey: Keys.simCharging.key)
+        userDefaults?.set(state.settings.simMusic, forKey: Keys.simMusic.key)
+        userDefaults?.set(state.pet.currentAction, forKey: Keys.currentAction.key)
+        userDefaults?.set(state.pet.bubbleText, forKey: Keys.bubbleText.key)
+        userDefaults?.set(state.settings.reminderEnabled, forKey: Keys.reminderEnabled.key)
         // standard 双写兜底：suite 对象即使 entitlement 无效也非 nil，写入可能被系统静默丢弃
         //（这正是"设置了开学日期但课表永远第 1 周"的头号嫌疑），焦点键双写保证可恢复
-        UserDefaults.standard.set(state.semester.startDate, forKey: Keys.semesterStartDate.rawValue)
-        print("[DataManager] syncUserDefaults semester.startDate='\(state.semester.startDate)' suite=\(userDefaults?.string(forKey: Keys.semesterStartDate.rawValue) ?? "nil") standard=\(UserDefaults.standard.string(forKey: Keys.semesterStartDate.rawValue) ?? "nil")")
+        UserDefaults.standard.set(state.semester.startDate, forKey: Keys.semesterStartDate.key)
+        print("[DataManager] syncUserDefaults semester.startDate='\(state.semester.startDate)' suite=\(userDefaults?.string(forKey: Keys.semesterStartDate.key) ?? "nil") standard=\(UserDefaults.standard.string(forKey: Keys.semesterStartDate.key) ?? "nil")")
     }
 
     /// 数据目录列表：App Group Documents + 沙盒 Documents/AppData（去重）。
@@ -894,8 +982,12 @@ class DataManager: ObservableObject {
         let fm = FileManager.default
         var dirs: [URL] = []
         if let dir = containerDirectory { dirs.append(dir) }
-        let sandboxBase = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        var sandboxBase = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AppData", isDirectory: true)
+        if let scope = datasetScope {
+            sandboxBase = sandboxBase.appendingPathComponent("users", isDirectory: true)
+                .appendingPathComponent(scope, isDirectory: true)
+        }
         if !dirs.contains(where: { $0.standardizedFileURL.path == sandboxBase.standardizedFileURL.path }) {
             dirs.append(sandboxBase)
         }

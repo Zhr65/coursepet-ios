@@ -793,7 +793,10 @@ enum AgentRemoteClient {
             // Apple 用户没有密码会失败抛错，属于罕见路径（30 天不打开 App 才会发生）
         }
 
-        // 1) 尝试登录
+        // 1) 没有登录态时才走设置页里的账号密码（游客 + 服务器模式）。
+        //    注意：这里只登录，绝不注册——旧实现在登录失败时自动 POST /auth/register，
+        //    结果"登录页用 A 账号、设置页填了 B 账号"会把 Agent 的所有读写落到一个新
+        //    自动创建的 C 账号上，本地和云端各写一半，是数据串号最现实的一条路径。
         let (loginData, loginHTTP) = try await post(baseURL: baseURL, path: "/auth/login",
                                                     token: nil, body: ["username": username, "password": password])
         if (loginHTTP as? HTTPURLResponse)?.statusCode == 200 {
@@ -803,24 +806,25 @@ enum AgentRemoteClient {
             return token
         }
 
-        // 2) 登录失败 → 自动注册（首次在该服务器使用此用户名）
-        let (regData, regHTTP) = try await post(
-            baseURL: baseURL, path: "/auth/register", token: nil,
-            body: ["username": username, "password": password, "pet_name": DataManager.shared.petName])
-        if (regHTTP as? HTTPURLResponse)?.statusCode == 200 {
-            let token = try JSONDecoder().decode(TokenResponse.self, from: regData).accessToken
-            cachedToken = token
-            tokenFingerprint = fingerprint
-            return token
-        }
-
-        // 注册也失败：多为"用户名已被占用但密码不对"
-        if let root = try? JSONSerialization.jsonObject(with: regData) as? [String: Any],
+        // 登录失败：多半是这个账号不在这台服务器上，或密码不对。把服务器的话原样带回去，
+        // 别自作聪明替他建号——建出来的号是空的，用户会以为数据丢了
+        if let root = try? JSONSerialization.jsonObject(with: loginData) as? [String: Any],
            let detail = root["detail"] as? String {
             throw NSError(domain: "CoursePetAgent", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: detail])
+                          userInfo: [NSLocalizedDescriptionKey:
+                                     "服务器账号登录失败（\(detail)）。请到登录页用同一账号登录，或核对 设置 → AI 管家 → 服务器模式 里的用户名密码。"])
         }
-        throw URLError(.badServerResponse)
+        throw NSError(domain: "CoursePetAgent", code: 2,
+                      userInfo: [NSLocalizedDescriptionKey:
+                                 "服务器账号登录失败。请到登录页登录，或核对 设置 → AI 管家 → 服务器模式 的账号密码。"])
+    }
+
+    /// 切账号时清掉所有"按上一次登录缓存"的东西。
+    /// 漏一个就会出现"换了账号但课表指纹还是上一个人的"——该推的没推、不该跳的跳过了。
+    static func invalidateSyncState() {
+        invalidateCachedToken()
+        lastCoursesFingerprint = nil
+        lastParcelsFingerprint = nil
     }
 
     /// 清掉内存里的 token 缓存（登出时调用，防止旧 token 被复用）

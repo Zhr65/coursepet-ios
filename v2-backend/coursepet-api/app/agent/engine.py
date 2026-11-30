@@ -343,25 +343,146 @@ async def send(user: User, text: str,
 _bg_tasks: set[asyncio.Task] = set()
 
 
-def _select_memories(entries: list[tuple[str, str]], query: str,
+def _select_memories(pairs: list[tuple], query: str,
                      limit: int = 8) -> list[tuple[str, str]]:
-    """记忆注入选择器：[(kind, content)] → 称呼类 PROFILE 常驻 + 按 query 相关性取 top-limit。
+    """记忆注入选择器：pairs = [(MemoryEntry 行, 解密后文本)] →
+    称呼类 PROFILE 常驻 + 其余按加权分数取 top-limit。
 
-    称呼/名字类记忆（"主人希望被称呼为X"）属于 PROFILE 层：用户问"你知道我叫什么吗"
-    与称呼记忆的哈希嵌入相关性弱，纯检索容易漏召回 → 这类记忆永远置顶注入，
-    不参与 top-N 竞争。其余条目：有 query 且记忆多于名额时按哈希嵌入余弦相关性取，
-    否则保序截断（上游已按 importance/时间排序）。
+    打分 = 0.55 语义相关 + 0.15 重要度 + 0.15 新鲜度 + 0.15 类型权重。
+    旧实现只有哈希嵌入余弦：同义不同词召回为 0，且所有条目权重一样——
+    "主人叫浩哥"和"上周三吃了黄焖鸡"抢同一个名额，命中回写也没记录，
+    衰减层拿不到任何"这条被用过"的信号。
+
+    称呼/名字类记忆属于 PROFILE 层：用户问"你知道我叫什么吗"与称呼记忆的哈希嵌入
+    相关性弱，纯检索容易漏召回 → 永远置顶注入，不参与 top-N 竞争。
     两侧向量均已 L2 归一化，点积即余弦。哈希嵌入是确定性纯函数，现场重算零迁移。"""
-    profile = [e for e in entries if _PROFILE_PAT.search(e[1])]
-    rest = [e for e in entries if not _PROFILE_PAT.search(e[1])]
+    profile = [p for p in pairs if _PROFILE_PAT.search(p[1])]
+    rest = [p for p in pairs if not _PROFILE_PAT.search(p[1])]
     slots = max(0, limit - len(profile))
     if query and len(rest) > slots:
         q = embed(query)
-        def score(entry: tuple[str, str]) -> float:
-            v = embed(entry[1])
-            return sum(a * b for a, b in zip(q, v))
-        return profile + sorted(rest, key=score, reverse=True)[:slots]
-    return profile + rest[:slots]
+
+        def score(pair: tuple) -> float:
+            row, text = pair
+            v = embed(text)
+            # 余弦截到 [0,1]：哈希嵌入非负，理论上不会为负，兜住旧数据
+            sem = max(0.0, min(1.0, sum(a * b for a, b in zip(q, v))))
+            imp = min(5, max(1, row.importance or 3)) / 5.0
+            kw = {"preference": 1.0, "person": 1.0, "promise": 0.85}.get(row.kind, 0.7)
+            return 0.55 * sem + 0.15 * imp + 0.15 * _freshness(row) + 0.15 * kw
+
+        picked = profile + sorted(rest, key=score, reverse=True)[:slots]
+    else:
+        picked = profile + rest[:slots]
+    _mark_memory_hits([p[0] for p in picked])
+    return [(p[0].kind, p[1]) for p in picked]
+
+
+def _freshness(row) -> float:
+    """新鲜度：以"最近被召回"为基准做指数衰减，半衰期 60 天。
+    用 last_hit_at 而不是 created_at——一条记得很早但每次都被召回的偏好，
+    不该因为"创建得早"被判成过时。"""
+    base = row.last_hit_at or row.created_at or datetime.now()
+    days = max(0.0, (datetime.now() - base).total_seconds() / 86400.0)
+    return 0.5 ** (days / 60.0)
+
+
+def _mark_memory_hits(rows: list) -> None:
+    """召回 = 有用：回写 last_hit_at，供衰减层判断"这条还在被用"。
+    一次 UPDATE 搞定，不逐条（注入路径在每轮对话的关键路径上）。失败静默。"""
+    ids = [r.id for r in rows if r is not None and r.id]
+    if not ids:
+        return
+    try:
+        db = SessionLocal()
+        try:
+            db.execute(update(MemoryEntry).where(MemoryEntry.id.in_(ids))
+                       .values(last_hit_at=func.now()))
+            db.commit()
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 —— 命中回写失败绝不影响对话
+        pass
+
+
+def _course_in_week(course, week: int) -> bool:
+    """单双周过滤（服务器端 Course 表只有 week_parity，没有起止周）"""
+    if getattr(course, "week_parity", "all") == "single":
+        return week % 2 == 1
+    if getattr(course, "week_parity", "all") == "double":
+        return week % 2 == 0
+    return True
+
+
+def _build_snapshot(db, user) -> str:
+    """把课表 / 未完成作业 / 本月支出压成 3~5 行注入 system prompt。
+
+    与 iOS 端 StateSnapshot 同源同口径。解决的问题一样：Agent 只有"现在几点、
+    第几周"，任何关于用户的问题都得先调工具，它永远像第一次见面，
+    不知道该不该提醒、不知道你现在有多忙——主动性无从谈起。
+    任何查询失败都返回空串：快照是锦上添花，绝不能影响对话。"""
+    try:
+        from ..models import Course, Homework, LedgerEntry
+        lines: list[str] = []
+        now = datetime.now()
+
+        week = current_week_number(user.semester_start_date)
+        if week is not None:
+            dow = now.weekday() + 1     # Python 周一=0 → 课表周一=1
+            rows = db.scalars(select(Course).where(Course.user_id == user.id,
+                                                   Course.day_of_week == dow)).all()
+            todays = sorted([c for c in rows if _course_in_week(c, week)],
+                            key=lambda c: c.start_time or "")
+            if todays:
+                minutes = now.hour * 60 + now.minute
+                upcoming = [c for c in todays if _hhmm_to_minutes(c.start_time) >= minutes]
+                if upcoming:
+                    brief = "、".join(f"{c.start_time}《{c.name}》"
+                                      + (f"({c.location})" if c.location else "")
+                                      for c in upcoming[:3])
+                    lines.append(f"· 今天还有 {len(upcoming)} 节课：{brief}")
+                else:
+                    lines.append(f"· 今天的课都上完了（共 {len(todays)} 节）")
+
+        pending = db.scalars(
+            select(Homework).where(Homework.user_id == user.id, Homework.is_done.is_(False))
+            .order_by(Homework.due_date.asc().nulls_last()).limit(5)).all()
+        if pending:
+            items = []
+            for h in pending:
+                due = f"（{h.due_date:%m-%d %H:%M} 截止）" if h.due_date else ""
+                items.append(f"{h.title}{due}")
+            lines.append(f"· 未完成作业：{'；'.join(items)}")
+
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        entries = db.scalars(
+            select(LedgerEntry).where(LedgerEntry.user_id == user.id,
+                                      LedgerEntry.created_at >= month_start)).all()
+        if entries:
+            total = sum(float(e.amount or 0) for e in entries)
+            by_cat: dict[str, float] = {}
+            for e in entries:
+                by_cat[e.category] = by_cat.get(e.category, 0) + float(e.amount or 0)
+            top = " / ".join(f"{k} {v:.0f}" for k, v in
+                             sorted(by_cat.items(), key=lambda kv: kv[1], reverse=True)[:2])
+            lines.append(f"· 本月支出 ¥{total:.0f}（{top}）")
+
+        if not lines:
+            return ""
+        return ("\n## 当前状态（App 里刚同步的真实数据，可以直接引用，不用再说\"我去查一下\"）\n"
+                + "\n".join(lines)
+                + "\n以上只是概览，需要细节（某天完整课表、某个作业的要求、某笔账）时再调工具查。\n")
+    except Exception:  # noqa: BLE001 —— 快照失败静默，绝不打断对话
+        return ""
+
+
+def _hhmm_to_minutes(text: str | None) -> int:
+    """"08:00" → 480；解析不出来当成一天结束（排在最后而不是排在最前）"""
+    try:
+        hh, mm = (text or "").split(":")
+        return int(hh) * 60 + int(mm)
+    except (ValueError, AttributeError):
+        return 24 * 60
 
 
 # 称呼类记忆识别（PROFILE 层常驻注入 + 确定性捕获共用同一正则）
@@ -433,15 +554,21 @@ _MEMORY_DIFF_SYSTEM = (
     "fact 事实（身份/学校/专业/目标/长期习惯）、preference 偏好（喜欢/讨厌什么、生活惯例"
     "如健身完会吃香蕉）、person 重要的人（室友/家人/朋友相关）、"
     "promise 承诺（主人答应过的事/有期限的任务）。"
-    "对照已知记忆检查本轮对话，输出一个 JSON 对象（不要输出任何其他内容）：\n"
-    '{"add":[{"kind":"fact","content":"一句话新记忆","ttl_days":null}],'
-    '"update":[{"old":"要修改的旧记忆原文","kind":"fact","content":"修改后的一句话","ttl_days":null}],'
+    "对照已知记忆检查这一段对话（可能有多轮），输出一个 JSON 对象（不要输出任何其他内容）：\n"
+    '{"summary":"这段对话一句话概括（≤40字）",'
+    '"add":[{"kind":"fact","importance":3,"content":"一句话新记忆","ttl_days":null}],'
+    '"update":[{"old":"要修改的旧记忆原文","kind":"fact","importance":3,"content":"修改后的一句话","ttl_days":null}],'
     '"forget":["要删除的旧记忆原文"]}\n'
     "什么值得记（宁缺毋滥）：身份、偏好与生活惯例、目标计划、承诺、重要的人记；"
-    "寒暄客套、一次性状态（如今晚加班）、工具确认、闲聊一律不记。"
+    "寒暄客套、一次性状态（如今晚加班）、工具确认、闲聊一律不记；"
+    "课表/作业/天气/快递这类工具查得到的数据也不记（它们是可变状态，不是关于主人的事实）。"
+    "importance 打分：5=身份或长期目标（姓名/专业/考研考公就业决定）、4=稳定偏好或重要的人、"
+    "3=一般事实、2=短期状态（这周在赶论文）、1=一次性临时信息（取件码/临时电话）。"
+    "多轮对话里跨轮才浮现的信息要合并成一条记（先说在考公、再说家里催、最后说决定考研 = 一条「决定考研」），"
+    "不要拆成三条互相矛盾的记忆。"
     "保质期：带明确期限的放 promise 并给 ttl_days=距到期天数（如周五交论文就给剩余天数）；"
     "取件码等临时号码放 fact 且 ttl_days=3；长期有效的给 ttl_days=null。"
-    "规则：add 最多 2 条；信息没变化就输出 {\"add\":[],\"update\":[],\"forget\":[]}；"
+    "规则：add 最多 3 条；信息没变化就输出 {\"summary\":\"…\",\"add\":[],\"update\":[],\"forget\":[]}；"
     "禁止编造；content 一句话不超过 60 字，第三人称（用「主人」开头），值内禁止英文双引号；"
     "绝不记录密码/身份证号/银行卡号/验证码原文；"
     "已过时/已完成的旧记忆放进 forget（比如已考完的试、已放弃的计划）。"
@@ -461,6 +588,17 @@ def _parse_ttl(ttl_raw, kind: str) -> datetime | None:
     if days is None and kind == "promise":
         days = 30
     return datetime.now() + timedelta(days=days) if days else None
+
+
+def _parse_importance(raw, default: int = 3) -> int:
+    """重要度换算（1~5）：模型没给 / 给错一律落到 default。
+    这个值决定召回排序与淘汰顺序——全是 1 的旧数据（importance=1）会被
+    有打分的新数据压下去，这符合预期（旧条目没被评估过，本来就该让位）。"""
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(5, n))
 
 
 async def _extract_memories(user_id: int, user_text: str, assistant_text: str) -> None:
@@ -489,16 +627,27 @@ async def _extract_memories(user_id: int, user_text: str, assistant_text: str) -
                 .order_by(MemoryEntry.importance.desc(), MemoryEntry.id.desc())
                 .limit(30)).all()
             existing = [(r.id, r.kind, decrypt_memory(user_id, r.content)) for r in rows]
+            # 窗口化：拉最近 6 条对话（约 3 轮）。旧实现只看最后一轮，中间轮次的信息
+            # 永久丢失；而且跨轮才浮现的事实（先说在考公、再说家里催、最后说决定考研）
+            # 单看每句都像闲聊，合起来才是重要信息。
+            recent = db.scalars(
+                select(ConversationMessage)
+                .where(ConversationMessage.user_id == user_id,
+                       ConversationMessage.role.in_(("user", "assistant")))
+                .order_by(ConversationMessage.id.desc()).limit(6)).all()
+            transcript = "\n".join(
+                ("用户：" if m.role == "user" else "助手：") + (m.content or "")[:300]
+                for m in reversed(recent))
         finally:
             db.close()
         existing = [(i, k, t) for i, k, t in existing if t]
         existing_vecs = [embed(t) for _, _, t in existing]   # 近重复检测用（哈希嵌入，本地零成本）
         existing_text = "\n".join(f"[{i}]({k}) {t}" for i, k, t in existing) if existing else "（还没有任何记忆）"
 
+        dialogue = transcript or f"用户说：{user_text[:800]}\n助手答：{assistant_text[:500]}"
         raw = await _cheap_llm(
             _MEMORY_DIFF_SYSTEM,
-            f"已知记忆：\n{existing_text}\n\n本轮对话：\n"
-            f"用户说：{user_text[:800]}\n助手答：{assistant_text[:500]}",
+            f"已知记忆：\n{existing_text}\n\n这一段对话：\n{dialogue}",
         )
         start, end = raw.find("{"), raw.rfind("}")
         if start < 0 or end <= start:
@@ -537,6 +686,7 @@ async def _extract_memories(user_id: int, user_text: str, assistant_text: str) -
                     continue
                 row = MemoryEntry(user_id=user_id, kind=kind,
                                   content=encrypt_memory(user_id, content),
+                                  importance=_parse_importance(item.get("importance")),
                                   expires_at=_parse_ttl(item.get("ttl_days"), kind))
                 db.add(row)
                 db.flush()
@@ -557,6 +707,7 @@ async def _extract_memories(user_id: int, user_text: str, assistant_text: str) -
                     kind = "fact"
                 row = MemoryEntry(user_id=user_id, kind=kind,
                                   content=encrypt_memory(user_id, content),
+                                  importance=_parse_importance(item.get("importance")),
                                   expires_at=_parse_ttl(item.get("ttl_days"), kind))
                 db.add(row)
                 db.flush()
@@ -569,6 +720,11 @@ async def _extract_memories(user_id: int, user_text: str, assistant_text: str) -
                 old_row = db.get(MemoryEntry, old_id) if old_id is not None else None
                 if old_row is not None:
                     old_row.superseded_by = -1
+            # 摘要：写 users.last_summary，注入 prompt 让"上次聊到哪"不断线。
+            # 单独存、不进记忆表——摘要不是"关于主人的事实"，混进去会污染召回排序
+            summary = str(diff.get("summary") or "").strip()
+            if 0 < len(summary) <= 60:
+                db.execute(update(User).where(User.id == user_id).values(last_summary=summary))
             db.commit()
             # 活跃条数超上限：淘汰低重要 + 最旧（硬删，腾出真实空间）
             ids = db.scalars(
@@ -684,9 +840,12 @@ async def _call_llm(history: list[Message], user: User,
                    or_(MemoryEntry.expires_at.is_(None), MemoryEntry.expires_at > func.now()))
             .order_by(MemoryEntry.importance.desc(), MemoryEntry.id.desc())
         ).all()
-        all_mem = [(r.kind, t) for r in rows if (t := decrypt_memory(user.id, r.content))]
+        mem_pairs = [(r, t) for r in rows if (t := decrypt_memory(user.id, r.content))]
         query_text = next((m.content for m in reversed(history) if m.role == "user" and m.content), "")
-        memories = _select_memories(all_mem, query_text)
+        memories = _select_memories(mem_pairs, query_text)
+        # 状态快照（课表/作业/账本）：让模型不调工具也知道用户现在的处境。
+        # 必须在 db 还活着时算（下面 finally 就 close 了）
+        snapshot = _build_snapshot(db, user)
         # 进行中的异步任务：注入 system prompt，让模型知道自己有哪些"定期承诺"，
         # 用户问"你都在帮我做什么"时不用再调 list_tasks 也能答
         tasks = db.scalars(
@@ -710,7 +869,7 @@ async def _call_llm(history: list[Message], user: User,
     payload_messages: list[dict] = [
         {"role": "system",
          "content": build_system_prompt(user, memories=list(memories), tasks=list(tasks),
-                                        calendar=calendar_context)}
+                                        calendar=calendar_context, snapshot=snapshot)}
     ]
     for msg in history:
         # 拍照多模态：带图 user 消息转 OpenAI vision content parts（base64 data URL）

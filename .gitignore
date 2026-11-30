@@ -19,6 +19,12 @@ ios/.backup_*/
 # WorkBuddy 本地工作数据（记忆/临时文件等，不入库）
 .workbuddy/
 
+# BrowserSkill 本地 daemon 运行目录（bsk / bsk-home，临时状态不入库）
+.bsk-home/
+
+# Sideloadly / iOSGods 签名工具在仓库根目录跑时留下的日志
+sideloadlydaemon.log
+
 # 安卓：签名 keystore（丢失/泄露都危险，绝不入库）
 android/app/*.jks
 android/app/*.keystore
@@ -27,3 +33,7 @@ android/.gradle/
 android/build/
 android/app/build/
 android/captures/
+
+# 手工改造备份（同目录 .bak）：只在本机留档，不入库也不参与编译
+*.swift.bak
+*.py.bak

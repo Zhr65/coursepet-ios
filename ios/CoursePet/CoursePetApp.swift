@@ -122,6 +122,9 @@ struct CoursePetApp: App {
                 NotificationManager.refreshAgentTasks()
                 // 作业平台同步拉取（服务器 30 分钟轮询学习通；端侧 3 分钟节流，静默失败）
                 Task { await AgentRemoteClient.syncAssignmentsIfNeeded() }
+                // 主动性检查：看一眼现在什么处境，有该说的话就自己开口
+                //（夜间静音、每信号每天一次、每天 2 条上限都在内部拦掉了）
+                Task { await ProactiveEngine.check(dataManager: dataManager) }
                 // 位置提醒：回前台重建围栏（手动杀掉 App 导致围栏失效后自愈）
                 LocationReminderManager.shared.bootstrap()
                 // 彩蛋成就：早上 8 点前打开 App 解锁「早起鸟」（静默解锁，成就墙可见）
@@ -174,6 +177,9 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !isLoggedIn && !skippedLogin {
                 LoginView(onLoggedIn: {
+                    // 登录成功 = 本地数据换主人：先把数据集切到这个账号，再让他进主页。
+                    // 顺序不能反——先进主页的话，首帧渲染的是上一个人的课表
+                    alignDatasetScope()
                     isLoggedIn = true
                 }, onSkipped: {
                     withAnimation { skippedLogin = true }
@@ -217,6 +223,7 @@ struct ContentView: View {
         // 自愈「重签清本地」导致的数据丢失（见 syncAfterLogin）
         .onChange(of: isLoggedIn) { newValue in
             if newValue {
+                alignDatasetScope()
                 syncAfterLogin()
                 // 自动跳学校课表导入：已绑定学校 + 记住了学号 + 本地还没课 → 弹 WebView 让用户登教务拉课表
                 let bound = UserDefaults.standard.integer(forKey: "school.boundId")
@@ -233,6 +240,10 @@ struct ContentView: View {
     /// 只有服务器明确拒绝（invalid，token 真失效已清 Keychain）→ 显示登录页。
     private func tryAutoRefresh() async {
         defer { autoRefreshing = false }
+        // 0) 本地数据集先对齐 Keychain 里的账号：老版本升级上来时 Keychain 有登录态
+        //    但没有 dataset.activeScope，不对齐就会一直读写未隔离的老路径，
+        //    换账号后看到的还是上一个人的数据
+        alignDatasetScope()
         guard isLoggedIn else { return }
         let server = AgentConfigStore.loadServerConfig()
         guard server.isConfigured else {
@@ -244,12 +255,25 @@ struct ContentView: View {
             isLoggedIn = false
             return
         }
+        // 刷新生效：老 Keychain 里没有 user_id，这一次刷新把它补齐了 → 再对齐一次
+        alignDatasetScope()
         // 冷启动自愈：本地课表为空（重签清容器 / 写盘被打断 / 解码失败）时，
         // 静默从服务器拉回一份。以前只有"登录那一刻"才合并，冷启动不复原，
         // 表现为"隔一段时间课表就没了，得去设置页手动点恢复"。
         if isLoggedIn, DataManager.shared.courses.isEmpty {
             await autoRestoreCoursesIfEmpty(server: server)
         }
+    }
+
+    /// 把本地数据集对齐到 Keychain 里的当前账号（scope 真的变了才切）。
+    /// 未登录、或老 Keychain 里没有 user_id 时 scope = nil —— 保持未隔离的老路径不动，
+    /// 绝不因为拿不到标识就把用户数据清空。
+    private func alignDatasetScope() {
+        let scope = AuthStore.currentScope
+        guard DataManager.shared.datasetScope != scope else { return }
+        DataManager.shared.switchDataset(scope: scope)
+        // 同步指纹也跟着换人：否则新账号的课表指纹可能恰好等于上一个人的，被"没变化"跳过
+        AgentRemoteClient.invalidateSyncState()
     }
 
     /// 启动时本地课表为空 → 静默从服务器拉回（不弹窗、不打扰；失败就保持空，用户仍可手动恢复）

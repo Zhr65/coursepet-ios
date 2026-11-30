@@ -32,6 +32,9 @@ class User(Base):
     steps_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     # Bark 推送 Key（App Store 免费 App Bark 的设备 Key；空串=未开启服务器主动推送）
     bark_key: Mapped[str] = mapped_column(String(100), default="")
+    # 最近一段对话的一句话摘要（记忆提炼时顺带写；注入 system prompt 做跨会话连续感）。
+    # 单独存而不混进 memory_entries：摘要不是"关于主人的事实"，混进去会污染召回排序。
+    last_summary: Mapped[str] = mapped_column(String(120), default="")
 
     # ═══════════════════════════════════════════════════════
     # 第三方登录绑定（Sign in with Apple / 微信）
@@ -226,9 +229,11 @@ class MemoryEntry(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     kind: Mapped[str] = mapped_column(String(16), default="fact")  # fact/preference/person/promise
     content: Mapped[str] = mapped_column(Text)          # Fernet 密文（原文一句话 ≤180 字）
-    importance: Mapped[int] = mapped_column(default=1)  # 权重：注入与淘汰排序（当前统一 1，预留）
+    importance: Mapped[int] = mapped_column(default=1)  # 权重：注入与淘汰排序（模型自评 1~5）
     superseded_by: Mapped[int | None] = mapped_column(nullable=True)  # 软删标记
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 保质期（NULL=长期）
+    # 最近一次被召回注入 prompt 的时间：衰减层基准（用"没被用"判过时，而不是"记得早"）
+    last_hit_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 

@@ -217,9 +217,13 @@ final class AgentEngine: ObservableObject {
             ActivityLogger.flushReadSummary()
             // 有活跃课程灵动岛时，让宠物在锁屏卡片上"开口"说出这条回复
             LiveActivityManager.updateAgentReply(answer)
-            // 端侧长期记忆：异步提取值得记住的事实（fire-and-forget，失败静默不阻塞）
+            // 端侧长期记忆：异步提取值得记住的事实（fire-and-forget，失败静默不阻塞）。
+            // 顺手跑一次衰减（内部按天节流，一天最多一次真正的清理）
             let asked = trimmed
-            Task { await AgentMemoryStore.maybeExtractFrom(lastUser: asked, lastAnswer: answer) }
+            Task {
+                AgentMemoryStore.decayIfNeeded()
+                await AgentMemoryStore.maybeExtractFrom(lastUser: asked, lastAnswer: answer)
+            }
             trimHistory()
             return
         }

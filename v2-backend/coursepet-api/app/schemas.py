@@ -28,6 +28,11 @@ class TokenOut(BaseModel):
     login_method: str = "password"
     # 管理员标记：客户端据此决定是否在设置页显示「邀请码管理」分组
     is_admin: bool = False
+    # 用户标识：端侧本地数据（课表/作业/账本/宠物）按它分数据集存储。
+    # 缺了这两个字段客户端就无法判断"这份本地数据是谁的"，换账号会看到上一个人的数据。
+    # user_id 是主键、username 给人看（设置页展示"当前登录：xxx"）。
+    user_id: int | None = None
+    username: str | None = None
 
 
 class AppleLoginIn(BaseModel):
