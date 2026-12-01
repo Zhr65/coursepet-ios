@@ -10,6 +10,8 @@ import AppIntents
 
 struct SettingsView: View {
     @EnvironmentObject var dataManager: DataManager
+    /// 设置以全屏页形式从「我的」进入，需要自己关自己（tab 时代不需要）
+    @Environment(\.dismiss) private var dismiss
     @State private var showResetConfirm = false
     // 数据备份
     @State private var showImporter = false
@@ -662,6 +664,18 @@ struct SettingsView: View {
                 diagnosticText = LADebug.text()
                 glassStyle = GlassTheme.style
             }
+            // 关闭入口：设置已从 tab 改成「我的」里弹出的全屏页，
+            // 没有 tab 栏可回，必须给一个显式关闭按钮（否则用户被困在这一页）。
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text("完成").fontWeight(.semibold)
+                    }
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
         }
         .sheet(isPresented: $showPetSheet) {
             PetAvatarSheet()

@@ -19,7 +19,10 @@ struct FocusView: View {
     @State private var showSettingsSheet = false
     @State private var toastMessage: String?
     // ── 统计 ──
-    @State private var statsRange: FocusStatsRange = .day
+    /// 统计详情是否展开（折叠卡 → 径向详情）
+    @State private var showStatsDetail = false
+    /// 折叠卡与详情页共用的形变命名空间（matchedGeometryEffect 靠它把两张卡连起来）
+    @Namespace private var statsNamespace
     /// 每秒心跳（刷新列表里的今日时长显示）
     @State private var now = Date()
 
@@ -43,7 +46,7 @@ struct FocusView: View {
                         )
                     }
                     addTaskButton
-                    statsSection         // 累计 / 今日 / 分布饼图
+                    statsSection         // 今日专注（点击径向展开详情）
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 4)
@@ -67,6 +70,18 @@ struct FocusView: View {
         .sheet(isPresented: $showSettingsSheet) {
             FocusSettingsSheet()
                 .environmentObject(store)
+        }
+        // 统计详情：用 fullScreenCover 而不是 sheet，让径向展开的形变不被 sheet 的
+        // 圆角/拖动条打断；关掉时把展开标记复位，卡片才能正常回收。
+        .fullScreenCover(isPresented: $showStatsDetail) {
+            NavigationStack {
+                FocusStatsDetailView(
+                    namespace: statsNamespace,
+                    todaySessions: todaySessions,
+                    totalMinutes: store.totalSummary(now: now).totalMinutes,
+                    onCollapse: { showStatsDetail = false }
+                )
+            }
         }
     }
 
@@ -117,119 +132,26 @@ struct FocusView: View {
 
     // MARK: - 统计区
     private var statsSection: some View {
-        VStack(spacing: 12) {
-            totalCard       // 累计专注
-            todayCard       // 今日专注
-            distributionCard // 专注时长分布（饼图）
-        }
+        // 折叠态：只露今日时长 + 两个摘要；点开推详情。
+        // 三张卡（累计/今日/分布）收成一张，详情页里再按「按任务 / 时间轴」分区块展开——
+        // 原来平铺占满半屏却看不到「什么时候专注了什么」，是用户明确反馈的问题。
+        FocusStatsCard(
+            namespace: statsNamespace,
+            todayMinutes: store.todaySummary(now: now).minutes,
+            totalMinutes: store.totalSummary(now: now).totalMinutes,
+            totalCount: store.totalSummary(now: now).count,
+            todaySessions: todaySessions,
+            onExpand: { showStatsDetail = true }
+        )
     }
 
-    private var totalCard: some View {
-        let s = store.totalSummary(now: now)
-        return GlassCard(padding: 14) {
-            HStack {
-                Text("累计专注")
-                    .font(.subheadline)
-                    .fontWeight(.semibold)
-                    .foregroundColor(.secondary)
-                Spacer()
-                Image(systemName: "chart.bar.fill")
-                    .foregroundColor(.indigo.opacity(0.6))
-            }
-            HStack(spacing: 0) {
-                statItem(value: "\(s.count)", label: "段数")
-                statItem(value: formatHoursMinutes(s.totalMinutes), label: "时长", highlight: true)
-                statItem(value: formatHoursMinutes(s.dailyAvgMinutes), label: "日均时长")
-            }
-        }
+    /// 今日的专注记录（FocusStore 没提供按日筛选，这里就地过滤：
+    /// 与 todaySummary 用同一个日界线口径，避免两处统计对不上）
+    private var todaySessions: [FocusSession] {
+        let cal = Calendar.current
+        return store.sessions.filter { cal.isDateInToday($0.start) }
     }
 
-    private var todayCard: some View {
-        let s = store.todaySummary(now: now)
-        return GlassCard(padding: 14) {
-            HStack {
-                Text("今日专注")
-                    .font(.subheadline)
-                    .fontWeight(.semibold)
-                    .foregroundColor(.secondary)
-                Spacer()
-            }
-            HStack(spacing: 0) {
-                statItem(value: "\(s.count)", label: "段数")
-                statItem(value: formatHoursMinutes(s.minutes), label: "时长", highlight: true)
-                statItem(value: formatHoursMinutes(s.longestMinutes), label: "最长一段")
-            }
-        }
-    }
-
-    private var distributionCard: some View {
-        let data = store.distribution(in: statsRange, now: now)
-        let totalMinutes = data.reduce(0) { $0 + $1.minutes }
-        return GlassCard(padding: 14) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("专注时长分布")
-                        .font(.subheadline)
-                        .fontWeight(.semibold)
-                    Spacer()
-                    Picker("区间", selection: $statsRange) {
-                        ForEach(FocusStatsRange.allCases, id: \.self) { r in
-                            Text(r.rawValue).tag(r)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 150)
-                }
-
-                if data.isEmpty {
-                    Text("这个区间还没有专注记录")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
-                } else {
-                    PieChartView(
-                        slices: data.map { PieSlice(minutes: $0.minutes, color: FocusPalette.colors($0.colorIndex).0) }
-                    )
-                    .frame(height: 170)
-                    Text("总计：\(formatHoursMinutes(totalMinutes))")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity)
-                    // 图例
-                    ForEach(data, id: \.name) { d in
-                        HStack(spacing: 8) {
-                            Circle().fill(FocusPalette.colors(d.colorIndex).0).frame(width: 9, height: 9)
-                            Text(d.name).font(.caption)
-                            Spacer()
-                            Text(totalMinutes > 0
-                                 ? "\(Int(Double(d.minutes) / Double(totalMinutes) * 100))%"
-                                 : "0%")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Text(formatHoursMinutes(d.minutes))
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .frame(width: 76, alignment: .trailing)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func statItem(value: String, label: String, highlight: Bool = false) -> some View {
-        VStack(spacing: 2) {
-            Text(value)
-                .font(highlight ? .title3.bold() : .title3)
-                .monospacedDigit()
-                .foregroundColor(.primary)
-            Text(label)
-                .font(.caption2)
-                .foregroundColor(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-    }
 
     /// "964" → "16小时4分" / "42" → "42分钟"
     private func formatHoursMinutes(_ minutes: Int) -> String {

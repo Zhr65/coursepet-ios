@@ -169,6 +169,8 @@ struct ContentView: View {
     @State private var showScanner = false
     /// 学校教务课表导入全屏页（登录成功后若已绑定学校且本地无课，自动弹出）
     @State private var showJiaoWuImport = false
+    /// 设置全屏页（「我的」页点设置进来；不再占 tab 位，但仍是全屏可读的一页）
+    @State private var showSettingsFull = false
 
     var body: some View {
         Group {
@@ -200,18 +202,23 @@ struct ContentView: View {
                 skippedLogin = false   // 登出后回到登录页（而不是又跳过）
             }
         }
-        // 登录页点"未配置服务器" / "已配置服务器" → 跳到设置页
+        // 登录页点"未配置服务器" / "已配置服务器" → 打开设置全屏页
         // 仅当用户已登录或游客模式进到主界面时才会触发（登录页本身就是登录态的反面）
         .onReceive(NotificationCenter.default.publisher(for: .coursepetOpenSettings)) { _ in
             if isLoggedIn || skippedLogin {
-                // 与 mainTabs 里 SettingsView 的 .tag 保持同一算式：
-                // 极简模式（关 AI）移掉聊聊 tab，设置 tag 从 4 上移到 3
-                selectedTab = intelligentMode ? 4 : 3
+                // 设置已从 tab 挪成全屏页（底部只剩课表/事务/专注/我的四个），
+                // 所以这里不再改 selectedTab，直接弹页
+                selectedTab = 3
+                showSettingsFull = true
             }
         }
         // 扫一扫全屏页：挂在最外层 Group，登录前后都可达（锁屏小组件冷启动也能直接进扫码）
         .fullScreenCover(isPresented: $showScanner) {
             ScanCodeView()
+        }
+        // 设置全屏页：「我的」点设置 / 登录页点服务器入口都汇到这里
+        .fullScreenCover(isPresented: $showSettingsFull) {
+            SettingsView()
         }
         // 学校教务课表导入全屏页（登录后自动跳 / 设置页手动进）
         .fullScreenCover(isPresented: $showJiaoWuImport) {
@@ -337,35 +344,32 @@ struct ContentView: View {
                     }
                     .tag(1)
 
-                // 聊聊 tab（Agent 聊天）：极简模式下隐藏（整个 tab 不挂载）
-                if intelligentMode {
-                    AgentChatView()
-                        .tabItem {
-                            Label("聊聊", systemImage: "message.fill")
-                        }
-                        .tag(2)
-                }
-
+                // 专注：固定 tag 2。极简模式下也不再上移——
+                // 「我的」把 AI 藏进二级页后，四个 tab 的位置对两种模式是一致的，
+                // 用户切换模式不会遇到「图标跳到别的位置」。
                 FocusView()
                     .tabItem {
                         Label("专注", systemImage: "timer")
                     }
-                    // 极简模式下专注 tag 从 3 上移到 2（因为聊聊 tab 被移除）
-                    .tag(intelligentMode ? 3 : 2)
+                    .tag(2)
 
-                SettingsView()
-                    .tabItem {
-                        Label("设置", systemImage: "gearshape")
-                    }
-                    .tag(intelligentMode ? 4 : 3)
+                // 「我的」：AI 对话 + 设置入口合并（原来「聊聊」「设置」各占一个 tab，
+                // 底部 5 个太挤；合并后底部 4 个，设置没消失、AI 也没有降级成小字）。
+                MineView(
+                    intelligentMode: intelligentMode,
+                    onOpenSettings: { showSettingsFull = true }
+                )
+                .tabItem {
+                    Label("我的", systemImage: "person.crop.circle")
+                }
+                .tag(3)
             }
             .tint(Color(.systemIndigo))
 
             // 全局下节课悬浮条：正在上课 / 课前 15 分钟内出现，点击跳课表 tab
-            // 只在「事务」「设置」tab 显示——聊天页有输入框、专注页有计时环、
-            // 课表页自己有下节课视图，这些 tab 底部都有常驻 UI，悬浮条会挡住
-            let settingsTag = intelligentMode ? 4 : 3
-            if selectedTab == 1 || selectedTab == settingsTag {
+            // 只在「事务」「我的」tab 显示——专注页有计时环、课表页自己有下节课视图，
+            // 这些 tab 底部都有常驻 UI，悬浮条会挡住
+            if selectedTab == 1 || selectedTab == 3 {
                 NextCourseBanner(onTap: { selectedTab = 0 })
                     .padding(.bottom, 58)
             }
@@ -390,15 +394,17 @@ struct ContentView: View {
 
     /// 深链统一入口：小组件/灵动岛/聊天卡片/通知点击，都走这里切 tab
     private func handleDeepLink(_ url: URL) {
-        // 极简模式下 tag 结构变了：聊聊 tab 被移除，后续 tag 上移
-        let focusTag = intelligentMode ? 3 : 2
-        let settingsTag = intelligentMode ? 4 : 3
+        // tag 现在是固定 0..3（课表/事务/专注/我的），不再随极简模式偏移——
+        // 「我的」把 AI 藏进二级页后两种模式的 tab 布局一致，深链无需分支
         switch url.host {
         case "schedule": selectedTab = 0
         case "todo":     selectedTab = 1
-        case "feed":     selectedTab = intelligentMode ? 2 : settingsTag   // 极简模式下聊聊 tab 不存在，跳设置页
-        case "focus":    selectedTab = focusTag
-        case "settings": selectedTab = settingsTag
+        case "focus":    selectedTab = 2
+        // feed（养成）页已并入「我的」，深链沿用到该 tab
+        case "feed":     selectedTab = 3
+        case "settings":
+            selectedTab = 3
+            showSettingsFull = true
         case "scan":     showScanner = true
         case "pay":
             // 锁屏付款码小组件的中转落点：小组件扩展进程里 openURL 会丢掉 path
