@@ -858,6 +858,92 @@ class DataManager: ObservableObject {
         Self.onParcelsChanged?()
     }
 
+    // MARK: - 平台同步合并
+    /// 批量合并从平台（菜鸟/丰巢等）同步下来的快递。
+    ///
+    /// 匹配键：取件码 > 运单号（两个都空就是垃圾数据，直接丢弃）。
+    /// 覆盖规则（这几条是正确性，不是风格）：
+    /// 1. **用户手动标记已取的件，状态永不回退** —— 平台数据滞后，同步回来还是"待取"，
+    ///    若无脑覆盖，用户会看到刚取走的件又冒出来。
+    /// 2. **驿站名只在本地为空时写入** —— 用户改过的驿站（比如"东门"改成"东门菜鸟"）不许被冲掉。
+    /// 3. 公司/标题/状态/到站时间这些「平台才知道」的字段，以平台为准，每次同步都刷。
+    /// 4. 短信来源的记录（source == "sms"）不因为平台同步而被删，只补字段。
+    @discardableResult
+    func mergeSyncedParcels(_ incoming: [ParcelItem]) -> (added: Int, updated: Int) {
+        var added = 0
+        var updated = 0
+        let now = Date()
+        // 全程操作局部副本，最后一次性赋值给 @Published 数组。
+        // 直接改 self.parcels 的话，每改一条就发一次 objectWillChange，
+        // 同步 100 条 = 100 次视图重算，列表会卡住好几秒。
+        var list = parcels
+
+        for var item in incoming {
+            let code = item.code.trimmingCharacters(in: .whitespacesAndNewlines)
+            let mail = (item.trackingNumber ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            // 取件码和单号都没有 → 这条数据没有任何识别价值，不入库
+            guard !code.isEmpty || !mail.isEmpty else { continue }
+
+            let hit = list.firstIndex { existing in
+                if !code.isEmpty, !existing.code.isEmpty, existing.code == code { return true }
+                if !mail.isEmpty, let m = existing.trackingNumber, !m.isEmpty, m == mail { return true }
+                return false
+            }
+
+            if let i = hit {
+                item.syncedAt = now
+                // ① 已取的不回退状态
+                if list[i].pickedAt != nil {
+                    item.statusKind = "awaiting"
+                    item.pickedAt = list[i].pickedAt
+                }
+                // ② 驿站只在本地空时写
+                if !list[i].station.isEmpty, !item.station.isEmpty {
+                    item.station = list[i].station
+                }
+                // ③ 用户手写的备注、手动来源标记不覆盖
+                item.note = list[i].note
+                if list[i].source == "manual" {
+                    item.source = "manual"
+                } else if let existing = list[i].source, !existing.isEmpty {
+                    // 保留"这条最初是从哪来的"：短信记录被菜鸟同步命中后，
+                    // 来源仍显示短信（用户才知道自己当初是收到短信记的）
+                    item.source = existing
+                }
+                // ④ 本地已有的取件码不许被"空"冲掉（平台有时只回单号不回码）
+                if list[i].code.isEmpty == false, item.code.isEmpty {
+                    item.code = list[i].code
+                }
+                // 保留最初记录时间：列表排序按"我什么时候知道的"，不该因为同步而刷新
+                item.createdAt = list[i].createdAt
+                item.id = list[i].id
+                list[i] = item
+                updated += 1
+            } else {
+                item.syncedAt = now
+                if item.source == nil { item.source = "cainiao" }
+                // 新件：到站时间缺失就用同步时刻兜底，否则"今天到的"会算错
+                if item.arrivedAt == nil { item.arrivedAt = now }
+                list.insert(item, at: 0)
+                added += 1
+            }
+        }
+
+        guard added > 0 || updated > 0 else { return (0, 0) }
+        // 上限保护：同步会持续灌数据，500 条以后的已取件自动淘汰（待取件永不淘汰）
+        if list.count > 500 {
+            let pickedOld = list.filter { $0.pickedAt != nil }
+                .sorted { ($0.pickedAt ?? .distantPast) < ($1.pickedAt ?? .distantPast) }
+            let dropCount = max(0, list.count - 500)
+            let dropIDs = Set(pickedOld.prefix(dropCount).map { $0.id })
+            if !dropIDs.isEmpty { list.removeAll { dropIDs.contains($0.id) } }
+        }
+        parcels = list
+        persistList(list, "parcels.json")
+        Self.onParcelsChanged?()
+        return (added, updated)
+    }
+
     // MARK: - 记账
     /// 新增一笔支出
     func addLedgerEntry(_ entry: LedgerEntry) {

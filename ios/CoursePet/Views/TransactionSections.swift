@@ -41,6 +41,9 @@ struct ParcelSection: View {
                 }
                 .font(.subheadline)
                 .glassListRow()
+
+                // 菜鸟同步入口：未授权时是"去授权"，已授权是"同步"
+                CainiaoSyncRow()
             }
 
             Section("📦 待取件") {
@@ -102,18 +105,43 @@ struct ParcelSection: View {
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 3) {
-                // 取件码大字（核心信息）
-                Text(parcel.code)
-                    .font(.body.monospaced().weight(.semibold))
-                    .strikethrough(parcel.pickedAt != nil, color: .secondary)
-                    .foregroundColor(parcel.pickedAt != nil ? .secondary : .primary)
-                Text(parcel.station)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                if let note = parcel.note, !note.isEmpty {
+                // 取件码大字（核心信息）。在途件没有取件码，用单号后 6 位顶替 ——
+                // 否则这行是一个空字符串，看起来像数据坏了
+                HStack(spacing: 6) {
+                    Text(parcel.code.isEmpty ? mailTailText(parcel) : parcel.code)
+                        .font(.body.monospaced().weight(.semibold))
+                        .strikethrough(parcel.pickedAt != nil, color: .secondary)
+                        .foregroundColor(parcel.pickedAt != nil ? .secondary : .primary)
+                    if parcel.isTransit {
+                        Text("在途")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.blue.opacity(0.12))
+                            .foregroundColor(.blue)
+                            .clipShape(Capsule())
+                    }
+                }
+                // 驿站 + 快递公司（公司只有平台同步来的才有，短信件没有就不显示）
+                HStack(spacing: 4) {
+                    Text(parcel.station.isEmpty ? "未知驿站" : parcel.station)
+                    if let company = parcel.company, !company.isEmpty {
+                        Text("· \(company)")
+                    }
+                }
+                .font(.caption)
+                .foregroundColor(.secondary)
+                // 商品标题优先（平台同步来的），没有才落回备注（手动/短信写的）
+                if let title = parcel.title, !title.isEmpty {
+                    Text(title)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                } else if let note = parcel.note, !note.isEmpty {
                     Text(note)
                         .font(.caption2)
                         .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
             }
 
@@ -143,6 +171,12 @@ struct ParcelSection: View {
             }
         }
         .glassListRow()
+    }
+
+    /// 在途件没有取件码时，用单号后 6 位当主标识（用户能拿它去驿站问）
+    private func mailTailText(_ parcel: ParcelItem) -> String {
+        guard let mail = parcel.trackingNumber, mail.count >= 6 else { return "无取件码" }
+        return "…" + mail.suffix(6)
     }
 
     // MARK: - 去取件（拉起取件 App —— 身份码页无官方深链，只能拉起 App 本体让用户点进去）
@@ -429,11 +463,14 @@ private struct AddParcelView: View {
         let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedStation = station.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCode.isEmpty else { return }
-        dataManager.addParcel(ParcelItem(
+        var parcel = ParcelItem(
             code: trimmedCode,
             station: trimmedStation.isEmpty ? "驿站" : trimmedStation,
             note: note.isEmpty ? nil : note
-        ))
+        )
+        // 手动录入的来源标记：平台同步不许覆盖它的备注与驿站
+        parcel.source = "manual"
+        dataManager.addParcel(parcel)
         dismiss()
     }
 }

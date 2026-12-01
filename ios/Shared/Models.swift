@@ -261,6 +261,88 @@ struct ParcelItem: Codable, Identifiable {
     var createdAt: Date = Date()
     /// 取件时间（nil = 未取）
     var pickedAt: Date? = nil
+
+    // ────────────────────────────────────────────────────────────
+    // 以下是「快递聚合」加的字段。全部 Optional，老 parcels.json 缺字段解不出 nil 也不报错。
+    // 为什么不用合成解码：parcels.json 是用户唯一一份快递数据，解码失败 = 全部消失。
+    // 合成解码对「非可选但有默认值」的字段仍会抛 keyNotFound（课表就这么丢过一次），
+    // 这里虽然全是 Optional 本可以合成，但显式写死更保险，代价只有 20 行。
+    // ────────────────────────────────────────────────────────────
+
+    /// 快递公司原始名（"中通"/"圆通"）。存原始名不存 code，接口换名时不会对不上。
+    var company: String? = nil
+    /// 包裹标题 / 商品名（菜鸟接口给什么存什么，没有就是 nil）
+    var title: String? = nil
+    /// 归一化状态：transit 在途 / awaiting 待取 / done 已签收。
+    /// 与 pickedAt 的关系：pickedAt 是「我取了」，done 是「快递公司说签收了」，两者独立。
+    var statusKind: String? = nil
+    /// 状态原始文案（接口/短信原文）。只用于展示，绝不拿来做逻辑判断——
+    /// 各平台文案毫无规范（"待取件"/"已到站"/"请及时领取"），当判断依据必然翻车。
+    var statusText: String? = nil
+    /// 来源：sms 短信 / cainiao 菜鸟同步 / manual 手动。决定覆盖优先级：
+    /// 平台同步不能覆盖手动记录，手动改过的驿站也不能被同步冲掉。
+    var source: String? = nil
+    /// 收件手机尾号（短信里常带，多号收件时用来区分是谁的件）
+    var phoneTail: String? = nil
+    /// 柜机格口号（丰巢类，"12"或"12号柜口"）
+    var cabinet: String? = nil
+    /// 到站时间（接口给的到达时刻）。与 createdAt 区分：createdAt 是「我记下来的时间」
+    var arrivedAt: Date? = nil
+    /// 最后一次从平台同步到的时间，用于显示"3 分钟前更新"，也用于节流
+    var syncedAt: Date? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, code, station, note, trackingNumber, createdAt, pickedAt
+        case company, title, statusKind, statusText, source
+        case phoneTail, cabinet, arrivedAt, syncedAt
+    }
+
+    init(code: String, station: String, note: String? = nil,
+         trackingNumber: String? = nil, createdAt: Date = Date(), pickedAt: Date? = nil) {
+        self.code = code
+        self.station = station
+        self.note = note
+        self.trackingNumber = trackingNumber
+        self.createdAt = createdAt
+        self.pickedAt = pickedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // id 缺失时现场生成：老数据里不可能没有（一直是必填），但少一条崩溃不如多一条新 id
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+        // code 是主键性质，实在解不出就给空串——由 UI 显示"未识别取件码"，
+        // 也比整份数组解码抛错、所有快递一起消失强
+        code = (try? c.decodeIfPresent(String.self, forKey: .code)) ?? ""
+        station = (try? c.decodeIfPresent(String.self, forKey: .station)) ?? ""
+        note = try? c.decodeIfPresent(String.self, forKey: .note)
+        trackingNumber = try? c.decodeIfPresent(String.self, forKey: .trackingNumber)
+        createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
+        pickedAt = try? c.decodeIfPresent(Date.self, forKey: .pickedAt)
+        company = try? c.decodeIfPresent(String.self, forKey: .company)
+        title = try? c.decodeIfPresent(String.self, forKey: .title)
+        statusKind = try? c.decodeIfPresent(String.self, forKey: .statusKind)
+        statusText = try? c.decodeIfPresent(String.self, forKey: .statusText)
+        source = try? c.decodeIfPresent(String.self, forKey: .source)
+        phoneTail = try? c.decodeIfPresent(String.self, forKey: .phoneTail)
+        cabinet = try? c.decodeIfPresent(String.self, forKey: .cabinet)
+        arrivedAt = try? c.decodeIfPresent(Date.self, forKey: .arrivedAt)
+        syncedAt = try? c.decodeIfPresent(Date.self, forKey: .syncedAt)
+    }
+
+    /// 展示用状态：优先 pickedAt（用户手动确认过），其次接口状态，兜底"待取"
+    var displayStatus: String {
+        if pickedAt != nil { return "已取" }
+        switch statusKind {
+        case "transit":  return "在途"
+        case "awaiting": return "待取"
+        case "done":     return "已签收"
+        default:         return "待取"
+        }
+    }
+
+    /// 是否还在路上（同步时用来判断"该不该显示在待取列表"）
+    var isTransit: Bool { pickedAt == nil && statusKind == "transit" }
 }
 
 // MARK: - 记账条目

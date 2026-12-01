@@ -63,11 +63,13 @@ enum SMSEventRouter {
                 if let tracking { line += "，单号 \(tracking)" }
                 return line + "。" + tag
             }
-            let parcel = ParcelItem(
+            var parcel = ParcelItem(
                 code: code,
                 station: stationText,
                 note: "短信自动识别 · \(sender.isEmpty ? "未知号码" : sender)",
                 trackingNumber: tracking)
+            // 标来源：平台同步命中这条记录时不覆盖，界面也能区分"短信记的"和"同步来的"
+            parcel.source = "sms"
             DataManager.shared.addParcel(parcel)
             ActivityTimelineStore.record(icon: "shippingbox",
                                          title: "从短信记下了一个快递",
