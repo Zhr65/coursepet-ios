@@ -102,7 +102,7 @@ enum AgentMemoryStore {
     }
 
     /// 有 query 时的排序分（四项加权，权重和为 1.0）
-    private static func weightedScore(_ item: AgentMemoryFact, queryVector: [Float]) -> Double {
+    private static func weightedScore(_ item: AgentMemoryFact, queryVector: [Double]) -> Double {
         let semantic = Double(LocalEmbedder.cosine(queryVector, LocalEmbedder.embed(item.fact)))
          // 余弦在 [0,1]（哈希嵌入非负），负值归零防止旧数据带符号
         let sem = max(0, min(1, semantic))

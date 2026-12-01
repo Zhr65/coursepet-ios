@@ -342,7 +342,12 @@ enum ChaoxingClient {
                     if let sec = parseRemainSeconds(remainText) {
                         // 剩余 ≤0（含"剩余0天0小时"）= 已过期/今天就到期的边界：归入今天之前，
                         // 让「只同步今天起的作业」规则把它挡住，防旧作业天天挂在列表
-                        due = sec > 0 ? now.addingTimeInterval(sec) : now.addingTimeInterval(-86400)
+                        let snapshot = sec > 0 ? now.addingTimeInterval(sec) : now.addingTimeInterval(-86400)
+                        // ⚠️ 上面这个 snapshot 是「当前时刻 + 剩余时长」的临时值，**不能直接用**。
+                        // 学习通页面只给相对剩余时间（"剩余2天3小时"），没有绝对截止时间，
+                        // 每次同步都会重新锚定 → 截止日永远往后漂，昨天到期的作业被算成明天到期。
+                        // 所以交给 dueDeadline 做一次性锚定：同名作业只认第一次算出的截止时间。
+                        due = dueDeadline(key: w.key, snapshot: snapshot, remain: sec)
                     } else {
                         due = nil   // 解析不出截止时间的同步作业不显示（多为历史旧账，无法判定新旧）
                     }
@@ -538,5 +543,45 @@ enum ChaoxingClient {
         let mi = firstMatch("(\\d+)\\s*分", text).flatMap { Int($0) } ?? 0
         guard d > 0 || h > 0 || mi > 0 else { return nil }
         return TimeInterval(d * 86400 + h * 3600 + mi * 60)
+    }
+
+    // MARK: - 截止时间一次性锚定
+    /// 学习通只给「剩余 2 天 3 小时」这类相对时间，没有绝对截止时刻。
+    /// 若每次同步都用「现在 + 剩余」重新算，同一个作业的截止日会随同步时刻不断后移
+    /// （剩 2 天时算 D+2，明天再同步剩 1 天又算成 D+2，永远到不了）—— 这就是
+    /// 「昨天就截止的作业一直显示明天到期」的根因。
+    ///
+    /// 做法：把首次见到的截止时间写进 App Group UserDefaults（key 用作业 key），
+    /// 之后同一份作业一律沿用锚点，不再用新的 snapshot 覆盖。锚点只在两种情况重置：
+    ///   ① 本次剩余时间明显变长（说明老师延长了截止时间）→ 按新值重新锚定
+    ///   ② 锚点已过期超过 7 天（清掉历史残留，避免字典无限增长）
+    ///
+    /// 为什么不能只用 snapshot：snapshot 的误差是「同步间隔」，而同步是高频背景行为
+    /// （回前台 3 分钟节流一次），累积漂移足以让截止日错出好几天。
+    private static func dueDeadline(key: String, snapshot: Date, remain: TimeInterval) -> Date {
+        let store = StorageLocation.defaults
+        let storeKey = "cx.dueAnchor.\(key)"
+        var anchors = store.dictionary(forKey: "cx.dueAnchors") as? [String: Double] ?? [:]
+
+        // 清理：超过 7 天前就已到期的锚点（防字典变大）
+        let cutoff = Date().addingTimeInterval(-7 * 86400).timeIntervalSince1970
+        anchors = anchors.filter { $0.value > cutoff }
+
+        if let existing = anchors[storeKey] {
+            let anchored = Date(timeIntervalSince1970: existing)
+            // 剩余时间比「锚点推算的剩余」长出 1 小时以上 → 老师延长了截止，重新锚定
+            let impliedRemain = anchored.timeIntervalSince(Date())
+            if remain > impliedRemain + 3600 {
+                anchors[storeKey] = snapshot.timeIntervalSince1970
+                store.set(anchors, forKey: "cx.dueAnchors")
+                return snapshot
+            }
+            store.set(anchors, forKey: "cx.dueAnchors")
+            return anchored      // 沿用首次锚点，时间不再漂移
+        }
+
+        anchors[storeKey] = snapshot.timeIntervalSince1970
+        store.set(anchors, forKey: "cx.dueAnchors")
+        return snapshot
     }
 }

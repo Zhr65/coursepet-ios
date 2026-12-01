@@ -254,9 +254,12 @@ struct ChaoxingQRSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
                         .fill(Color(.systemBackground).opacity(0.18)))
                     .overlay(
-                        LinearGradient(colors: [.white.opacity(0.30), .white.opacity(0.06),
-                                                .clear, .white.opacity(0.10)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                        // 用 Rectangle().fill() 包一层：LinearGradient 同时符合 View 和 ShapeStyle，
+                        // 两者在 iOS 16+ 都有 blendMode(_:)，直接链式调用会 ambiguous。
+                        Rectangle()
+                            .fill(LinearGradient(colors: [.white.opacity(0.30), .white.opacity(0.06),
+                                                          .clear, .white.opacity(0.10)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
                             .blendMode(.plusLighter))
                     .overlay(
                         RoundedRectangle(cornerRadius: 22, style: .continuous)
