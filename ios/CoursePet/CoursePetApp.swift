@@ -167,6 +167,8 @@ struct ContentView: View {
     @State private var intelligentMode: Bool = StorageLocation.defaults.object(forKey: "intelligent.mode") as? Bool ?? true
     /// 扫一扫全屏页（coursepet://scan 深链触发：事务页按钮/锁屏小组件/Siri 快捷指令都汇到这里）
     @State private var showScanner = false
+    /// 校园扫码路由（锁屏的洗浴/洗衣/吹风小组件、学校页按钮都汇到这里）
+    @ObservedObject private var campusRouter = CampusQRRouter.shared
     /// 学校教务课表导入全屏页（登录成功后若已绑定学校且本地无课，自动弹出）
     @State private var showJiaoWuImport = false
     /// 设置全屏页（「我的」页点设置进来；不再占 tab 位，但仍是全屏可读的一页）
@@ -212,9 +214,34 @@ struct ContentView: View {
                 showSettingsFull = true
             }
         }
-        // 扫一扫全屏页：挂在最外层 Group，登录前后都可达（锁屏小组件冷启动也能直接进扫码）
-        .fullScreenCover(isPresented: $showScanner) {
-            ScanCodeView()
+        // 扫一扫全屏页。两个入口共用一个 cover：
+        //   · showScanner —— 通用扫一扫（事务页按钮 / 锁屏扫码小组件 / Siri）
+        //   · campusRouter.shouldPresentScanner —— 校园扫码（锁屏洗浴/洗衣/吹风小组件、
+        //     学校页三个入口），扫完把内容交回路由再进流程页
+        // 曾经是两个独立的 fullScreenCover，同时触发时只有前一个生效、后一个被静默吞掉；
+        // 合成一个后用 isPresented 的组合值决定行为，不再有覆盖顺序问题。
+        .fullScreenCover(isPresented: Binding(
+            get: { showScanner || campusRouter.shouldPresentScanner },
+            set: { newValue in
+                if !newValue {
+                    showScanner = false
+                    campusRouter.cancel()
+                }
+            }
+        )) {
+            if campusRouter.shouldPresentScanner {
+                ScanCodeView(onScanned: { content in
+                    campusRouter.handleScanned(content)
+                }, onCancel: {
+                    campusRouter.cancel()
+                })
+            } else {
+                ScanCodeView()
+            }
+        }
+        // 扫码完成后的流程页
+        .sheet(item: $campusRouter.activeFlow) { flow in
+            CampusFlowView(flow: flow, content: campusRouter.scannedContent ?? "")
         }
         // 设置全屏页：「我的」点设置 / 登录页点服务器入口都汇到这里
         .fullScreenCover(isPresented: $showSettingsFull) {
@@ -337,24 +364,26 @@ struct ContentView: View {
                 }
                 .tag(0)
 
-                TodoView()
+                // 「生活」：作业 / 快递 / 专注 三分段。
+                // 记账删掉了（2026-12）：手动记账是低频伪需求，短信/银行短信自动记账
+                // 仍在后台跑（DataManager.ledgerEntries 与服务器同步逻辑一并保留），
+                // 只是不再给手动录入的 UI 入口。腾出的分段位给了专注——
+                // 专注原来是独立 tab，测试它的使用频率没有高到值得独占一格。
+                LifeView()
                     .badge(dataManager.pendingCount > 0 ? Text("\(dataManager.pendingCount)") : nil)
                     .tabItem {
-                        Label("事务", systemImage: "checklist")
+                        Label("生活", systemImage: "checklist")
                     }
                     .tag(1)
 
-                // 专注：固定 tag 2。极简模式下也不再上移——
-                // 「我的」把 AI 藏进二级页后，四个 tab 的位置对两种模式是一致的，
-                // 用户切换模式不会遇到「图标跳到别的位置」。
-                FocusView()
+                // 「学校」：校园数据。电费 / 校园卡 / 空教室 / 考试 / 成绩 / 教材 / 洗浴洗衣吹风
+                SchoolView()
                     .tabItem {
-                        Label("专注", systemImage: "timer")
+                        Label("学校", systemImage: "building.columns")
                     }
                     .tag(2)
 
-                // 「我的」：AI 对话 + 设置入口合并（原来「聊聊」「设置」各占一个 tab，
-                // 底部 5 个太挤；合并后底部 4 个，设置没消失、AI 也没有降级成小字）。
+                // 「我的」：AI 对话 + 设置入口 + 专注统计入口
                 MineView(
                     intelligentMode: intelligentMode,
                     onOpenSettings: { showSettingsFull = true }
@@ -394,18 +423,28 @@ struct ContentView: View {
 
     /// 深链统一入口：小组件/灵动岛/聊天卡片/通知点击，都走这里切 tab
     private func handleDeepLink(_ url: URL) {
-        // tag 现在是固定 0..3（课表/事务/专注/我的），不再随极简模式偏移——
-        // 「我的」把 AI 藏进二级页后两种模式的 tab 布局一致，深链无需分支
+        // tab 固定 0..3（课表/生活/学校/我的）
         switch url.host {
         case "schedule": selectedTab = 0
-        case "todo":     selectedTab = 1
-        case "focus":    selectedTab = 2
+        case "todo":     selectedTab = 1     // 兼容旧链接：作业仍在「生活」页
+        case "life":     selectedTab = 1
+        case "school":   selectedTab = 2
+        // 专注不再是独立 tab，深链进「生活」页（专注是其中一段）
+        case "focus":    selectedTab = 1
         // feed（养成）页已并入「我的」，深链沿用到该 tab
         case "feed":     selectedTab = 3
         case "settings":
             selectedTab = 3
             showSettingsFull = true
-        case "scan":     showScanner = true
+        case "scan":
+            // 带 target 参数时先记下意图（锁屏的洗浴/洗衣/吹风小组件用这条）
+            let target = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "target" })?.value
+            if let t = target, let flow = CampusFlow(rawValue: t) {
+                CampusQRRouter.shared.begin(target: flow)
+            } else {
+                showScanner = true
+            }
         case "pay":
             // 锁屏付款码小组件的中转落点：小组件扩展进程里 openURL 会丢掉 path
             // （只把目标 App 拉到前台，落首页而不是付款码页），所以小组件只发

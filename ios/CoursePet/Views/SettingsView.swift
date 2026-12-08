@@ -25,6 +25,10 @@ struct SettingsView: View {
     @State private var serverConfigured = false
     // 位置提醒（走近教学楼报下节课）：围栏列表与开关状态都在 LocationReminderManager
     @ObservedObject private var locationReminder = LocationReminderManager.shared
+    // 校园账号（电费/空教室/成绩的数据来源）
+    @ObservedObject private var campusStore = CampusStore.shared
+    @State private var showCampusLogin = false
+    @State private var showUnbindCampusConfirm = false
     @State private var showAddPlaceAlert = false
     @State private var newPlaceName = ""
     @State private var addError: String?
@@ -554,6 +558,44 @@ struct SettingsView: View {
                     }
                     .glassRowCard()
 
+                // ── 校园账号 ──
+                sectionHeader("校园账号")
+                    Group {
+                        HStack(spacing: 10) {
+                            SettingIcon(color: campusStore.isLoggedIn ? .green : .gray,
+                                        systemImage: "graduationcap.fill")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("新疆理工学院")
+                                    .font(.subheadline)
+                                Text(campusAccountSubtitle)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if campusStore.isLoggedIn {
+                                Button("解绑") {
+                                    showUnbindCampusConfirm = true
+                                }
+                                .font(.caption)
+                                .foregroundColor(.red)
+                            } else {
+                                Button("绑定") {
+                                    showCampusLogin = true
+                                }
+                                .font(.caption)
+                                .foregroundColor(.indigo)
+                            }
+                        }
+                        // 解绑只清校园数据，不动课表/宠物等本机数据——
+                        // 这句说明是必要的，否则用户不敢点
+                        Text("绑定后可在「学校」页查看电费、空教室、考试与成绩。账号密码只存本机 Keychain，可随时解绑清除。")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .padding(.leading, 38)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .glassRowCard()
+
                 // ── 数据 ──
                 sectionHeader("数据")
                     Group {
@@ -680,6 +722,18 @@ struct SettingsView: View {
         .sheet(isPresented: $showPetSheet) {
             PetAvatarSheet()
         }
+        // 校园账号绑定 / 解绑
+        .sheet(isPresented: $showCampusLogin) {
+            CampusLoginView()
+        }
+        .alert("解绑校园账号", isPresented: $showUnbindCampusConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("解绑", role: .destructive) {
+                campusStore.logout()
+            }
+        } message: {
+            Text("将清除本机保存的学号、密码和登录态。「学校」页会回到未绑定状态，课表、宠物进度等其他数据不受影响。")
+        }
         .onAppear {
             // 兼容旧数据：charId 不在九种预设里时归一为 char1
             if PetCatalog.character(id: dataManager.charId) == nil {
@@ -726,8 +780,18 @@ struct SettingsView: View {
         return UIImage(contentsOfFile: url.path)
     }
 
-    // MARK: - 数据备份
-    // iOS 26 上 UIActivityViewController（sheet 桥接/手动 present）与 List 行内 ShareLink 均有闪退，
+    // MARK: - 校园账号
+
+    /// 设置页校园账号行的副标题
+    private var campusAccountSubtitle: String {
+        guard campusStore.isLoggedIn else { return "未绑定 · 点右侧绑定" }
+        let name = campusStore.session?.realName ?? ""
+        let sid = campusStore.session?.studentId ?? ""
+        if name.isEmpty { return sid.isEmpty ? "已绑定" : sid }
+        return sid.isEmpty ? name : "\(name) · \(sid)"
+    }
+
+    // MARK: - 数据备份    // iOS 26 上 UIActivityViewController（sheet 桥接/手动 present）与 List 行内 ShareLink 均有闪退，
     // 导出彻底改走"文件 App"通道：写入 Documents/Exports，用户自行从文件 App 取件转发。
     /// 从服务器拉回课表并合并回本地（本地因重装/清缓存丢失时的恢复键）
     private func restoreCoursesFromServer() async {

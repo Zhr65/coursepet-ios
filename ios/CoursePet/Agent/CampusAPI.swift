@@ -1,0 +1,658 @@
+// MARK: - 校园数据 API 客户端
+//
+// 三条链路合在这一个文件里，因为它们的鉴权形态相同（都靠 token），
+// 拆开反而要在三个地方重复错误处理和登录态判断。
+//
+// 链路 A：xllite（xllite.sayqz.com）—— 电费 / 校园卡 / 成绩 / 考试 / 教材清单
+//   登录：POST /api/v2/auth/login  payload 只认 {username, password}
+//         多给任何字段（schoolCode/sid/studentId…）一律 400 invalid_input
+//   业务：payload 里带 {"accessToken": <token>}，放 header 无效（实测 5 种都 401）
+//
+// 链路 B：教务 jw.xjit.edu.cn —— 空教室
+//   CAS 表单登录，关键在 failN=-1：服务端按客户端自报的失败次数决定要不要校验
+//   图形验证码，传 -1 就永远不查。fpVisitorId 留空也不拦。
+//
+// 链路 C：图书馆 lib.xjistedu.cn（汇文 OPAC）—— 馆藏可借数
+//   POST /meta-local/opac/search/ 条件格式是 queryFieldList[{field,operator,values}]
+//   不需要登录，纯查询
+import Foundation
+
+actor CampusAPI {
+
+    static let shared = CampusAPI()
+
+    // MARK: 端点
+
+    private static let xllite = "https://xllite.sayqz.com"
+    private static let jwHost = "https://jw.xjit.edu.cn"
+    private static let casHost = "https://cas.xjit.edu.cn"
+    private static let libHost = "https://lib.xjistedu.cn"
+
+    /// App 自报的版本号，xllite 用它做客户端校验。
+    ///
+    /// 为什么写死而不是读 Bundle.version：这是**对端 App 的版本号**，不是我们自己的。
+    /// xllite 服务端按 x-app-version / x-app-code 判断"这是哪个客户端在调"，
+    /// 填 CoursePet 自己的版本会直接被拒。2026-12 实测 1.0.9 / 17 有效。
+    ///
+    /// 风险：xllite 发新版后如果强制升级，这里要跟着改。
+    /// 届时表现为 400/426 类错误，日志里搜 "x-app-version" 即可定位。
+    private static let appVersion = "1.0.9"
+    private static let appCode = "17"
+
+    private let session: URLSession
+    /// 缓存的 RSA 公钥，避免每次请求都拉一次
+    private var cachedPublicKey: CampusJWE.PublicKey?
+    /// 缓存的图书馆 token 无需——OPAC 是匿名的
+
+    init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 40
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpShouldSetCookies = true
+        self.session = URLSession(configuration: cfg)
+    }
+
+    // MARK: - 链路 A：xllite
+
+    /// 公钥（带缓存）。服务端每次 get 都会换一对，但同一 kid 复用一个就够。
+    private func publicKey(forceRefresh: Bool = false) async throws -> CampusJWE.PublicKey {
+        if !forceRefresh, let cached = cachedPublicKey { return cached }
+        var req = URLRequest(url: URL(string: Self.xllite + "/api/v2/security/public-key")!)
+        req.httpMethod = "GET"
+        req.setValue(Self.appVersion, forHTTPHeaderField: "x-app-version")
+        req.setValue(Self.appCode, forHTTPHeaderField: "x-app-code")
+
+        let (data, resp) = try await send(req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw CampusError.http((resp as? HTTPURLResponse)?.statusCode ?? -1, "取公钥失败")
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pk = obj["public_key"] as? [String: Any],
+              let kid = pk["kid"] as? String,
+              let n = pk["n"] as? String,
+              let e = pk["e"] as? String else {
+            throw CampusError.decode("public-key 结构不认识")
+        }
+        let key = try CampusJWE.makePublicKey(n: n, e: e, kid: kid)
+        cachedPublicKey = key
+        return key
+    }
+
+    /// 调一个 xllite 业务接口，返回解包后的 data 字段
+    private func callXllite(path: String,
+                            payload: [String: Any],
+                            retryOnKeyMismatch: Bool = true) async throws -> Any? {
+        let key = try await publicKey()
+        let sealed = try CampusJWE.seal(path: path, payload: payload, key: key)
+
+        var req = URLRequest(url: URL(string: Self.xllite + path)!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.appVersion, forHTTPHeaderField: "x-app-version")
+        req.setValue(Self.appCode, forHTTPHeaderField: "x-app-code")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["jwe": sealed.compact])
+
+        let (data, _) = try await send(req)
+
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CampusError.decode("响应不是 JSON")
+        }
+
+        // 响应有两种形态：
+        //   {jwe: "..."}                      → 加密业务数据
+        //   {ok: false, error: {code, message}} → 明文错误
+        if let jwe = obj["jwe"] as? String {
+            let opened = try CampusJWE.open(jwe, path: path,
+                                            requestID: sealed.requestID,
+                                            responseKey: sealed.responseKey)
+            return opened
+        }
+        if let ok = obj["ok"] as? Bool, ok == false,
+           let err = obj["error"] as? [String: Any] {
+            let code = err["code"] as? String ?? ""
+            let msg = err["message"] as? String ?? "未知错误"
+            // 公钥轮换：服务端换了密钥对时，旧 kid 会解不开。
+            // 这类失败通常表现为 decrypt 相关的 crypto 错误或 session 异常，
+            // 刷新一次公钥重试；只重试一次，避免死循环。
+            if retryOnKeyMismatch, code == "invalid_envelope" {
+                cachedPublicKey = nil
+                return try await callXllite(path: path, payload: payload,
+                                            retryOnKeyMismatch: false)
+            }
+            throw CampusError.business(code: code, message: msg)
+        }
+        return nil
+    }
+
+    /// 登录。成功后返回 CampusSession（含 accessToken / expiresAt）。
+    /// 注意 payload 只放 username + password —— 多放字段服务端直接 400。
+    func login(username: String, password: String) async throws -> CampusSession {
+        let raw = try await callXllite(path: "/api/v2/auth/login",
+                                       payload: ["username": username,
+                                                 "password": password])
+        guard let d = raw as? [String: Any],
+              let token = d["accessToken"] as? String, !token.isEmpty else {
+            throw CampusError.decode("登录响应缺少 accessToken")
+        }
+        var s = CampusSession()
+        s.accessToken = token
+        s.expiresAt = (d["expiresAt"] as? Int) ?? 0
+        s.username = (d["username"] as? String) ?? username
+        s.studentId = s.username
+        return s
+    }
+
+    /// 学籍信息（姓名/学院/专业/班级）。登录后补 CampusSession 的头像行用。
+    func fetchProfile(token: String) async throws -> CampusSession {
+        let raw = try await callXllite(path: "/api/v2/academic/profile",
+                                       payload: ["accessToken": token])
+        var s = CampusSession()
+        s.accessToken = token
+        if let d = raw as? [String: Any] {
+            s.realName = (d["name"] as? String) ?? ""
+            s.college = (d["college"] as? String) ?? ""
+            s.major = (d["major"] as? String) ?? ""
+            s.className = (d["className"] as? String) ?? ""
+            s.studentId = (d["studentId"] as? String) ?? ""
+            s.username = s.studentId
+        }
+        return s
+    }
+
+    /// 电费。一次拿全：剩余度数、单价、房间、卡余额、金额档位。
+    func fetchElectricity(token: String) async throws -> CampusElectricity {
+        let raw = try await callXllite(path: "/api/v2/electricity/recharge/config",
+                                       payload: ["accessToken": token])
+        var e = CampusElectricity()
+        guard let d = raw as? [String: Any] else { return e }
+
+        if let rem = d["remainingElectricity"] as? [String: Any] {
+            e.remaining = Self.doubleValue(rem["value"])
+            e.unit = (rem["unit"] as? String) ?? "度"
+        }
+        if let price = d["price"] as? [String: Any] {
+            e.price = Self.doubleValue(price["value"])
+        }
+        if let room = d["room"] as? [String: Any] {
+            e.building = (room["buildingName"] as? String) ?? ""
+            e.level = (room["levelName"] as? String) ?? ""
+            e.room = (room["roomName"] as? String) ?? ""
+        }
+        if let bal = d["cardBalance"] as? [String: Any] {
+            e.cardBalance = Self.doubleValue(bal["value"])
+        }
+        if let opts = d["amountOptions"] as? [[String: Any]] {
+            e.amountOptions = opts.compactMap { Self.doubleValue($0["amount"]) }
+        }
+        return e
+    }
+
+    /// 校园卡余额
+    func fetchCard(token: String) async throws -> CampusCard {
+        let raw = try await callXllite(path: "/api/v2/campus-card/balance",
+                                       payload: ["accessToken": token])
+        var card = CampusCard()
+        guard let d = raw as? [String: Any] else { return card }
+        if let arr = d["accounts"] as? [[String: Any]] {
+            card.accounts = arr.compactMap { item in
+                var a = CampusCard.Account()
+                a.typeCode = (item["typeCode"] as? String) ?? ""
+                a.typeName = (item["typeName"] as? String) ?? ""
+                a.balance = Self.doubleValue(item["balance"])
+                return a
+            }
+        }
+        return card
+    }
+
+    /// 校园卡充值配置（金额档位 + 可用的支付方式）
+    func fetchCardRechargeConfig(token: String) async throws -> (amounts: [Double], payMethods: [(code: String, name: String)]) {
+        let raw = try await callXllite(path: "/api/v2/campus-card/recharge/config",
+                                       payload: ["accessToken": token])
+        guard let d = raw as? [String: Any] else { return ([], []) }
+        let amounts = (d["amountOptions"] as? [[String: Any]] ?? [])
+            .compactMap { Self.doubleValue($0["amount"]) }
+        let methods = (d["payMethods"] as? [[String: Any]] ?? []).compactMap { m -> (String, String)? in
+            guard let code = m["code"] as? String, let name = m["name"] as? String else { return nil }
+            return (code, name)
+        }
+        return (amounts, methods)
+    }
+
+    /// 考试。补考标记由 makeupGrades 匹配得出——这是教务页面要翻两页才看得到的信息。
+    func fetchExams(token: String) async throws -> [CampusExam] {
+        let raw = try await callXllite(path: "/api/v2/academic/exams",
+                                       payload: ["accessToken": token])
+        guard let d = raw as? [String: Any],
+              let arr = d["exams"] as? [[String: Any]] else { return [] }
+
+        // 同时拉成绩里的补考记录，用课程名打标
+        var makeupNames = Set<String>()
+        if let g = try? await callXllite(path: "/api/v2/academic/grades",
+                                         payload: ["accessToken": token]) as? [String: Any],
+           let mk = g["makeupGrades"] as? [[String: Any]] {
+            for m in mk {
+                if let n = m["courseName"] as? String { makeupNames.insert(n) }
+            }
+        }
+
+        return arr.compactMap { item -> CampusExam? in
+            guard let name = item["courseName"] as? String else { return nil }
+            var e = CampusExam()
+            e.courseName = name
+            e.examTime = (item["examTime"] as? String) ?? ""
+            e.examPlace = (item["examPlace"] as? String) ?? ""
+            e.isMakeup = makeupNames.contains(name)
+            return e
+        }
+        .sorted { ($0.startDate ?? .distantFuture) < ($1.startDate ?? .distantFuture) }
+    }
+
+    /// 成绩汇总 + 分学期 + 挂科明细
+    func fetchGrades(token: String) async throws -> CampusGrades {
+        let raw = try await callXllite(path: "/api/v2/academic/grades",
+                                       payload: ["accessToken": token])
+        var g = CampusGrades()
+        guard let d = raw as? [String: Any] else { return g }
+        if let s = d["summary"] as? [String: Any] {
+            g.courseCount = (s["courseCount"] as? Int) ?? 0
+            g.totalCredits = Self.doubleValue(s["totalCredits"])
+            g.weightedGradePoint = Self.doubleValue(s["weightedGradePoint"])
+            g.failedCourseCount = (s["failedCourseCount"] as? Int) ?? 0
+        }
+        if let arr = d["terms"] as? [[String: Any]] {
+            g.terms = arr.compactMap { item -> CampusGrades.TermSummary? in
+                guard let t = item["term"] as? String else { return nil }
+                var ts = CampusGrades.TermSummary()
+                ts.term = t
+                ts.courseCount = (item["courseCount"] as? Int) ?? 0
+                ts.totalCredits = Self.doubleValue(item["totalCredits"])
+                ts.weightedGradePoint = Self.doubleValue(item["weightedGradePoint"])
+                ts.failedCourseCount = (item["failedCourseCount"] as? Int) ?? 0
+                return ts
+            }
+        }
+        if let arr = d["failedCourses"] as? [[String: Any]] {
+            g.failedCourses = arr.compactMap { item -> CampusGrades.FailedCourse? in
+                guard let n = item["courseName"] as? String else { return nil }
+                var f = CampusGrades.FailedCourse()
+                f.term = (item["term"] as? String) ?? ""
+                f.courseName = n
+                f.score = (item["score"] as? String) ?? ""
+                f.credit = (item["credit"] as? String) ?? ""
+                return f
+            }
+        }
+        return g
+    }
+
+    /// 教材清单（还没查馆藏，totalCount = -1）
+    func fetchTextbooks(token: String) async throws -> [CampusTextbook] {
+        let raw = try await callXllite(path: "/api/v2/academic/textbooks/list",
+                                       payload: ["accessToken": token])
+        guard let d = raw as? [String: Any],
+              let rows = d["rows"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { item -> CampusTextbook? in
+            guard let bn = item["bookName"] as? String, !bn.isEmpty else { return nil }
+            var t = CampusTextbook()
+            t.courseName = (item["courseName"] as? String) ?? ""
+            t.bookName = bn
+            t.isbn = (item["isbn"] as? String) ?? ""
+            t.price = (item["price"] as? String) ?? ""
+            t.publisher = (item["publisher"] as? String) ?? ""
+            return t
+        }
+    }
+
+    // MARK: - 链路 C：图书馆馆藏
+
+    /// 按 ISBN 查图书馆可借数。返回 (总馆藏, 可借, 索书号, 位置)。
+    /// 查不到返回 nil（不抛错——教材库存是增强信息，缺了不该影响主流程）。
+    func libraryStock(isbn: String, keyword: String) async -> (total: Int, available: Int, callNo: String, location: String)? {
+        guard let url = URL(string: Self.libHost + "/meta-local/opac/search/") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.libHost, forHTTPHeaderField: "Origin")
+        req.setValue(Self.libHost + "/space/index", forHTTPHeaderField: "Referer")
+
+        // 优先用 ISBN 精确查；没有 ISBN 就退回题名关键词
+        let field = isbn.isEmpty ? "all" : "isbns"
+        let value = isbn.isEmpty ? keyword : isbn
+        let body: [String: Any] = [
+            "page": 1,
+            "pageSize": 3,
+            "indexName": "idx.opac",
+            "sortField": "relevance",
+            "sortType": "desc",
+            "collapseField": "groupId",
+            "filterFieldList": [],
+            "queryFieldList": [["field": field, "operator": "*", "values": [value]]],
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        guard let (data, _) = try? await send(req),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let d = obj["data"] as? [String: Any],
+              let list = d["dataList"] as? [[String: Any]],
+              let first = list.first,
+              let bibId = first["bibId"] as? String else { return nil }
+
+        // 再查该书的馆藏明细，统计"可借"数量
+        guard let hURL = URL(string: Self.libHost + "/meta-local/opac/bibs/\(bibId)/holdings") else { return nil }
+        var hReq = URLRequest(url: hURL)
+        hReq.httpMethod = "GET"
+        guard let (hData, _) = try? await send(hReq),
+              let hObj = try? JSONSerialization.jsonObject(with: hData) as? [String: Any],
+              let hData2 = hObj["data"] as? [String: Any] else {
+            // 有书目没馆藏明细：至少把索书号带回去
+            let callNo = (first["callno"] as? [String])?.first ?? ""
+            return (0, 0, callNo, "")
+        }
+        // holdings 是「JSON 字符串套 JSON」，服务端这么封的
+        var holdings: [[String: Any]] = []
+        if let s = hData2["holdings"] as? String,
+           let raw = s.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: raw) as? [[String: Any]] {
+            holdings = arr
+        } else if let arr = hData2["holdings"] as? [[String: Any]] {
+            holdings = arr
+        }
+
+        let available = holdings.filter { ($0["status"] as? String) == "可借" }.count
+        let callNo = (holdings.first?["callNo"] as? String)
+            ?? (first["callno"] as? [String])?.first ?? ""
+        let loc = (holdings.first?["locationName"] as? String) ?? ""
+        return (holdings.count, available, callNo, loc)
+    }
+
+    // MARK: - 链路 B：教务空教室
+
+    /// 一个 CAS 会话，登录一次可复用（同一个 Cookie 罐）。
+    private var jwSession: URLSession?
+
+    private func jwURLSession() -> URLSession {
+        if let s = jwSession { return s }
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.httpCookieStorage = HTTPCookieStorage.shared
+        cfg.httpShouldSetCookies = true
+        let s = URLSession(configuration: cfg)
+        jwSession = s
+        return s
+    }
+
+    /// CAS 登录教务。成功即会话 Cookie 进了共享罐子，后续请求直接可用。
+    ///
+    /// failN = "-1" 是整条链路的关键：服务端拿这个客户端自报的字段决定要不要校验
+    /// 图形验证码，-1（<5）就完全不查。fpVisitorId（设备指纹）留空也不拦。
+    /// 实测阶梯：failN=-1/0/4 → 401 Invalid credentials；failN=5/9 → reCAPTCHA failed。
+    func loginJiaoWu(username: String, password: String) async throws {
+        let s = jwURLSession()
+
+        // 1) 取登录页 + execution
+        let loginURL = Self.casHost + "/cas/login?service=" + (Self.jwHost + "/").addingPercentEncoding(withAllowedCharacters: .alphanumerics).orEmpty
+        guard let lu = URL(string: loginURL) else { throw CampusError.network("CAS 地址非法") }
+        var req = URLRequest(url: lu)
+        req.httpMethod = "GET"
+        let (pageData, _) = try await send(req, override: s)
+        guard let html = String(data: pageData, encoding: .utf8),
+              let exec = Self.firstMatch(in: html, pattern: #"name="execution" value="([^"]+)""#) else {
+            throw CampusError.decode("登录页取不到 execution")
+        }
+
+        // 2) 取 RSA 公钥
+        guard let pkURL = URL(string: Self.casHost + "/cas/jwt/publicKey") else {
+            throw CampusError.network("公钥地址非法")
+        }
+        var pkReq = URLRequest(url: pkURL)
+        pkReq.httpMethod = "GET"
+        let (pemData, _) = try await send(pkReq, override: s)
+        guard let pem = String(data: pemData, encoding: .utf8) else {
+            throw CampusError.decode("公钥不是文本")
+        }
+        let wrappedPwd = try Self.rsaWrapPEM(pem, password)
+
+        // 3) 提交表单
+        var form = URLComponents()
+        form.queryItems = [
+            .init(name: "username", value: username),
+            .init(name: "password", value: wrappedPwd),
+            .init(name: "captcha", value: ""),
+            .init(name: "currentMenu", value: "1"),
+            .init(name: "failN", value: "-1"),
+            .init(name: "mfaState", value: ""),
+            .init(name: "execution", value: exec),
+            .init(name: "_eventId", value: "submit"),
+            .init(name: "geolocation", value: ""),
+            .init(name: "fpVisitorId", value: ""),
+        ]
+        var postReq = URLRequest(url: lu)
+        postReq.httpMethod = "POST"
+        postReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        postReq.setValue(lu.absoluteString, forHTTPHeaderField: "Referer")
+        postReq.httpBody = (form.percentEncodedQuery ?? "").data(using: .utf8)
+
+        // 不让 URLSession 自动跟随 302 —— ticket 在 Location 头里，跟丢了就没了
+        let delegate = NoRedirectDelegate()
+        let tmpSession = URLSession(configuration: {
+            let c = URLSessionConfiguration.default
+            c.httpCookieStorage = HTTPCookieStorage.shared
+            c.httpShouldSetCookies = true
+            return c
+        }(), delegate: delegate, delegateQueue: nil)
+
+        let (_, resp) = try await tmpSession.data(for: postReq)
+        guard let http = resp as? HTTPURLResponse else {
+            throw CampusError.network("登录无响应")
+        }
+        let location = http.value(forHTTPHeaderField: "Location") ?? ""
+        if http.statusCode == 401 {
+            throw CampusError.business(code: "bad_credentials", message: "学号或密码错误")
+        }
+        guard location.contains("ticket=") else {
+            // 200 且没有 ticket：通常是 MFA 或账号未激活
+            throw CampusError.business(code: "login_failed",
+                                       message: "登录未成功（可能需要双因子验证或账号未激活）")
+        }
+
+        // 4) 带 ticket 访问教务，建立 jw 域会话
+        guard let jwURL = URL(string: location) else { throw CampusError.network("回跳地址非法") }
+        var ticketReq = URLRequest(url: jwURL)
+        ticketReq.httpMethod = "GET"
+        _ = try await send(ticketReq, override: s)
+    }
+
+    /// 查某天各教室的空闲情况。
+    /// - Parameters:
+    ///   - week: 教学周（第几周）
+    ///   - weekday: 1=周一 … 7=周日
+    ///
+    /// 关键：教务的 kbxx_classroom_ifr 只填**你查的那一天**的列，其它列全空。
+    /// 所以必须按天查，不能一次拿整周（早期脚本就因为查的是周四却按周二读，得出"全校都空"）。
+    func fetchClassrooms(week: Int, weekday: Int) async throws -> [CampusClassroom] {
+        let s = jwURLSession()
+
+        // 1) 先拿表单页，取 kbjcmsid（节次模式 id，每个部署不同）
+        guard let formURL = URL(string: Self.jwHost + "/jsxsd/kbcx/kbxx_classroom") else {
+            throw CampusError.network("空教室页地址非法")
+        }
+        var formReq = URLRequest(url: formURL)
+        formReq.httpMethod = "GET"
+        let (formData, _) = try await send(formReq, override: s)
+        guard let formHTML = String(data: formData, encoding: .utf8) else {
+            throw CampusError.decode("空教室页不是文本")
+        }
+        // 会话失效时这里拿到的是登录页
+        guard formHTML.contains("kbxx_classroom") || formHTML.contains("xnxqh") else {
+            throw CampusError.business(code: "jw_session_invalid", message: "教务会话已失效，请重新登录")
+        }
+        let kbjcmsid = Self.firstMatch(in: formHTML,
+                                       pattern: #"<select[^>]*name="kbjcmsid"[^>]*>\s*<option[^>]*value="([A-F0-9]+)""#)
+            ?? "9E6F5CB77D7B4B4092F7CDC50DF79ADA"
+        let term = Self.firstMatch(in: formHTML,
+                                   pattern: #"<select[^>]*name="xnxqh"[^>]*>\s*<option[^>]*value="(\d{4}-\d{4}-\d)"#)
+            ?? "2026-2027-1"
+
+        // 2) 提交查询
+        guard let qURL = URL(string: Self.jwHost + "/jsxsd/kbcx/kbxx_classroom_ifr") else {
+            throw CampusError.network("查询地址非法")
+        }
+        var comp = URLComponents()
+        comp.queryItems = [
+            .init(name: "xnxqh", value: term),
+            .init(name: "kbjcmsid", value: kbjcmsid),
+            .init(name: "skyx", value: ""),
+            .init(name: "xqid", value: "1"),            // 1 = 校本部
+            .init(name: "jzwid", value: ""),            // 空 = 全部楼栋
+            .init(name: "skjs", value: ""),
+            .init(name: "zc1", value: String(week)),
+            .init(name: "zc2", value: String(week)),
+            .init(name: "skxq1", value: String(weekday)),
+            .init(name: "skxq2", value: String(weekday)),
+            .init(name: "jc1", value: "1"),
+            .init(name: "jc2", value: "10"),
+        ]
+        var qReq = URLRequest(url: qURL)
+        qReq.httpMethod = "POST"
+        qReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        qReq.setValue(formURL.absoluteString, forHTTPHeaderField: "Referer")
+        qReq.httpBody = (comp.percentEncodedQuery ?? "").data(using: .utf8)
+
+        let (resData, _) = try await send(qReq, override: s)
+        guard let resHTML = String(data: resData, encoding: .utf8) else {
+            throw CampusError.decode("空教室结果不是文本")
+        }
+        return Self.parseClassroomMatrix(resHTML, weekday: weekday)
+    }
+
+    /// 解析强智的教室×节次矩阵。
+    /// 表结构：第 1 行是星期表头（8 格：空 + 周一..周日），
+    ///         第 2 行是节次表头（36 格：教室名 + 7天×5节），
+    ///         数据行同 36 格。
+    static func parseClassroomMatrix(_ html: String, weekday: Int) -> [CampusClassroom] {
+        // 只取第一个 table（页面上只有这一个矩阵表）
+        guard let tableRange = html.range(of: "<table", options: .caseInsensitive),
+              let tableEnd = html.range(of: "</table>", options: .caseInsensitive,
+                                        range: tableRange.lowerBound..<html.endIndex) else {
+            return []
+        }
+        let table = String(html[tableRange.lowerBound..<tableEnd.upperBound])
+
+        // 按行切
+        let rows = Self.matches(in: table, pattern: #"(?s)<tr[^>]*>(.*?)</tr>"#)
+        var out: [CampusClassroom] = []
+        let dayIndex = max(0, min(6, weekday - 1))
+
+        for row in rows {
+            let cells = Self.matches(in: row, pattern: #"(?s)<t[dh][^>]*>(.*?)</t[dh]>"#)
+            guard cells.count >= 36 else { continue }
+            let name = Self.stripTags(cells[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name != "教室\\节次", !name.hasPrefix("教室") else { continue }
+
+            var free = [Bool](repeating: false, count: 5)
+            for slot in 0..<5 {
+                let idx = 1 + dayIndex * 5 + slot
+                guard idx < cells.count else { continue }
+                let text = Self.stripTags(cells[idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                free[slot] = text.isEmpty
+            }
+            out.append(CampusClassroom(name: name, freeSlots: free))
+        }
+        return out
+    }
+
+    // MARK: - 网络底座
+
+    private func send(_ req: URLRequest, override: URLSession? = nil) async throws -> (Data, URLResponse) {
+        do {
+            return try await (override ?? session).data(for: req)
+        } catch {
+            throw CampusError.network(error.localizedDescription)
+        }
+    }
+
+    // MARK: - 小工具
+
+    static func doubleValue(_ any: Any?) -> Double {
+        if let d = any as? Double { return d }
+        if let i = any as? Int { return Double(i) }
+        if let s = any as? String { return Double(s) ?? 0 }
+        if let n = any as? NSNumber { return n.doubleValue }
+        return 0
+    }
+
+    static func firstMatch(in text: String, pattern: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              m.numberOfRanges > 1,
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[r])
+    }
+
+    static func matches(in text: String, pattern: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
+            return []
+        }
+        return re.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { m in
+            guard let r = Range(m.range, in: text) else { return nil }
+            return String(text[r])
+        }
+    }
+
+    static func stripTags(_ s: String) -> String {
+        s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+    }
+
+    /// CAS 的密码用 RSA PKCS#1 v1.5 加密，再拼 "__RSA__" 前缀。
+    /// 用 SecKeyCreateEncryptedData 的 .rsaEncryptionPKCS1 —— 注意不是 OAEP：
+    /// 服务端 jsencrypt（前端）用的是 PKCS#1 v1.5，用 OAEP 会解不出来。
+    static func rsaWrapPEM(_ pem: String, _ value: String) throws -> String {
+        // PEM → DER
+        let body = pem
+            .replacingOccurrences(of: "-----BEGIN PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----END PUBLIC KEY-----", with: "")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+        guard let der = Data(base64Encoded: body) else {
+            throw CampusError.crypto("公钥 PEM 解码失败")
+        }
+        let attrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass: kSecAttrKeyClassPublic,
+        ]
+        var err: Unmanaged<CFError>?
+        guard let key = SecKeyCreateWithData(der as CFData, attrs as CFDictionary, &err) else {
+            throw CampusError.crypto("公钥构造失败")
+        }
+        var encErr: Unmanaged<CFError>?
+        guard let ct = SecKeyCreateEncryptedData(key, .rsaEncryptionPKCS1,
+                                                 Data(value.utf8) as CFData, &encErr) as Data? else {
+            throw CampusError.crypto("密码加密失败")
+        }
+        return "__RSA__" + ct.base64EncodedString()
+    }
+}
+
+// MARK: - 禁止自动跟随 302
+
+/// 登录成功时 ticket 在 Location 头里，URLSession 默认会自动跟随并丢掉中间响应，
+/// 那样就拿不到 ticket 了。这里显式拦掉重定向。
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private extension Optional where Wrapped == String {
+    var orEmpty: String { self ?? "" }
+}

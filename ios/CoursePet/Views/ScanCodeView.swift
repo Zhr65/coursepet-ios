@@ -239,6 +239,12 @@ struct CameraScannerView: UIViewControllerRepresentable {
 
 // MARK: - 扫码页
 struct ScanCodeView: View {
+    /// 扫到内容后的回调。nil = 走默认行为（认得出归属就跳第三方 App，否则展示结果卡）。
+    /// 校园码（洗浴/洗衣/吹风）走这个回调，把内容交回 CampusQRRouter 再进流程页。
+    var onScanned: ((String) -> Void)? = nil
+    /// 取消回调（默认直接 dismiss；外层需要在取消时清路由状态）
+    var onCancel: (() -> Void)? = nil
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
 
@@ -301,7 +307,10 @@ struct ScanCodeView: View {
     // MARK: 顶部控件
     private var topBar: some View {
         HStack {
-            Button { dismiss() } label: {
+            Button {
+                if let onCancel { onCancel() }
+                dismiss()
+            } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 28))
                     .foregroundColor(.white.opacity(0.85))
@@ -462,9 +471,21 @@ struct ScanCodeView: View {
 
     private func handleScan(_ raw: String) {
         rawText = raw
+        cancelPendingAutoOpen()
+
+        // 从校园入口进来（洗浴/洗衣/吹风小组件、学校页按钮）：
+        // 内容直接交回 CampusQRRouter，不进通用的"猜归属 + 跳第三方 App"逻辑。
+        // 这条分支必须在分类之前——校园码的域名不在 ScanAppRouter 表里，
+        // 走通用逻辑会停在结果卡上，用户还得再点一次。
+        if let onScanned {
+            controller?.stop()
+            onScanned(raw)
+            dismiss()
+            return
+        }
+
         let classified = ScanPayloadRouter.classify(raw)
         payload = classified
-        cancelPendingAutoOpen()
         // 认不出归属的码（纯文本 / Wi-Fi / 表里没有的域名）停在卡片上等用户决定，
         // 只有"知道该去哪儿"的码才自动跳 —— 误扫的代价从"多按一次"变成"被甩进陌生 App"，
         // 所以判定标准卡在"表里有明确落点"这一条上，不做任何猜测性匹配。

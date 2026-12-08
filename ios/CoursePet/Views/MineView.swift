@@ -131,7 +131,6 @@ struct MineView: View {
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
             .fill(GlassSurface(cornerRadius: 18, cheap: true)))
     }
-
     private func entryRow(icon: String, tint: Color, title: String,
                           subtitle: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
