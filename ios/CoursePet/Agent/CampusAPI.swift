@@ -93,9 +93,13 @@ actor CampusAPI {
         req.setValue(Self.appCode, forHTTPHeaderField: "x-app-code")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["jwe": sealed.compact])
 
+        let started = Date()
         let (data, _) = try await send(req)
+        let cost = Int(Date().timeIntervalSince(started) * 1000)
+        await logCampus(.info, "xllite", "POST \(path)", "HTTP \(data.count)B \(cost)ms")
 
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            await logCampus(.error, "xllite", "POST \(path)", "响应不是 JSON")
             throw CampusError.decode("响应不是 JSON")
         }
 
@@ -103,15 +107,21 @@ actor CampusAPI {
         //   {jwe: "..."}                      → 加密业务数据
         //   {ok: false, error: {code, message}} → 明文错误
         if let jwe = obj["jwe"] as? String {
-            let opened = try CampusJWE.open(jwe, path: path,
-                                            requestID: sealed.requestID,
-                                            responseKey: sealed.responseKey)
-            return opened
+            do {
+                let opened = try CampusJWE.open(jwe, path: path,
+                                                requestID: sealed.requestID,
+                                                responseKey: sealed.responseKey)
+                return opened
+            } catch {
+                await logCampus(.error, "xllite", "POST \(path)", "JWE解密失败: \(error.localizedDescription)")
+                throw error
+            }
         }
         if let ok = obj["ok"] as? Bool, ok == false,
            let err = obj["error"] as? [String: Any] {
             let code = err["code"] as? String ?? ""
             let msg = err["message"] as? String ?? "未知错误"
+            await logCampus(.warn, "xllite", "POST \(path)", "业务错误 code=\(code) msg=\(msg)")
             // 公钥轮换：服务端换了密钥对时，旧 kid 会解不开。
             // 这类失败通常表现为 decrypt 相关的 crypto 错误或 session 异常，
             // 刷新一次公钥重试；只重试一次，避免死循环。
@@ -125,16 +135,27 @@ actor CampusAPI {
         return nil
     }
 
+    /// 跨 actor 写诊断日志（CampusLogger 在主 actor）。
+    private func logCampus(_ level: CampusLogger.Level, _ module: String,
+                           _ event: String, _ detail: String) async {
+        await MainActor.run {
+            CampusLogger.shared.log(level, module: module, event: event, detail: detail)
+        }
+    }
+
     /// 登录。成功后返回 CampusSession（含 accessToken / expiresAt）。
     /// 注意 payload 只放 username + password —— 多放字段服务端直接 400。
     func login(username: String, password: String) async throws -> CampusSession {
+        await logCampus(.info, "xllite", "登录", "发起认证请求")
         let raw = try await callXllite(path: "/api/v2/auth/login",
                                        payload: ["username": username,
                                                  "password": password])
         guard let d = raw as? [String: Any],
               let token = d["accessToken"] as? String, !token.isEmpty else {
+            await logCampus(.error, "xllite", "登录", "响应缺少 accessToken")
             throw CampusError.decode("登录响应缺少 accessToken")
         }
+        await logCampus(.info, "xllite", "登录", "认证成功")
         var s = CampusSession()
         s.accessToken = token
         s.expiresAt = (d["expiresAt"] as? Int) ?? 0
@@ -337,7 +358,10 @@ actor CampusAPI {
               let d = obj["data"] as? [String: Any],
               let list = d["dataList"] as? [[String: Any]],
               let first = list.first,
-              let bibId = first["bibId"] as? String else { return nil }
+              let bibId = first["bibId"] as? String else {
+            await logCampus(.warn, "lib", "馆藏检索", "无结果 field=\(field)")
+            return nil
+        }
 
         // 再查该书的馆藏明细，统计"可借"数量
         guard let hURL = URL(string: Self.libHost + "/meta-local/opac/bibs/\(bibId)/holdings") else { return nil }
@@ -486,8 +510,10 @@ actor CampusAPI {
         }
         // 会话失效时这里拿到的是登录页
         guard formHTML.contains("kbxx_classroom") || formHTML.contains("xnxqh") else {
+            await logCampus(.warn, "jw", "空教室", "会话失效，页面是登录页")
             throw CampusError.business(code: "jw_session_invalid", message: "教务会话已失效，请重新登录")
         }
+        await logCampus(.info, "jw", "空教室", "查询 第\(week)周 周\(weekday)")
         let kbjcmsid = Self.firstMatch(in: formHTML,
                                        pattern: #"<select[^>]*name="kbjcmsid"[^>]*>\s*<option[^>]*value="([A-F0-9]+)""#)
             ?? "9E6F5CB77D7B4B4092F7CDC50DF79ADA"
@@ -522,9 +548,12 @@ actor CampusAPI {
 
         let (resData, _) = try await send(qReq, override: s)
         guard let resHTML = String(data: resData, encoding: .utf8) else {
+            await logCampus(.error, "jw", "空教室", "结果不是文本")
             throw CampusError.decode("空教室结果不是文本")
         }
-        return Self.parseClassroomMatrix(resHTML, weekday: weekday)
+        let rooms = Self.parseClassroomMatrix(resHTML, weekday: weekday)
+        await logCampus(rooms.isEmpty ? .warn : .info, "jw", "空教室", "解析到 \(rooms.count) 间教室")
+        return rooms
     }
 
     /// 解析强智的教室×节次矩阵。

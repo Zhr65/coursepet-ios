@@ -29,6 +29,9 @@ struct SettingsView: View {
     @ObservedObject private var campusStore = CampusStore.shared
     @State private var showCampusLogin = false
     @State private var showUnbindCampusConfirm = false
+    // 校园功能诊断日志（临时：真机验证完会移除）
+    @ObservedObject private var campusLogger = CampusLogger.shared
+    @State private var showDiagnostics = false
     @State private var showAddPlaceAlert = false
     @State private var newPlaceName = ""
     @State private var addError: String?
@@ -593,6 +596,24 @@ struct SettingsView: View {
                             .foregroundColor(.secondary)
                             .padding(.leading, 38)
                             .fixedSize(horizontal: false, vertical: true)
+
+                        // 诊断日志：功能试用期的反馈通道，稳定后会移除
+                        Button {
+                            showDiagnostics = true
+                        } label: {
+                            HStack {
+                                rowLabel(icon: "doc.text.magnifyingglass", tint: .orange,
+                                         title: "校园功能诊断日志")
+                                Spacer()
+                                Text("\(campusLogger.entries.count) 条")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
                     }
                     .glassRowCard()
 
@@ -733,6 +754,9 @@ struct SettingsView: View {
             }
         } message: {
             Text("将清除本机保存的学号、密码和登录态。「学校」页会回到未绑定状态，课表、宠物进度等其他数据不受影响。")
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            CampusDiagnosticsView()
         }
         .onAppear {
             // 兼容旧数据：charId 不在九种预设里时归一为 char1
