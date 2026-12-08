@@ -49,8 +49,9 @@ struct CampusLoginView: View {
                 }
             }
             .onAppear {
-                // 记住上次的学号（密码不预填，安全习惯）
-                if sid.isEmpty, let saved = UserDefaults.standard.string(forKey: "campus.lastSid") {
+                // 记住上次的学号（密码不预填，安全习惯）。
+                // 键必须按 CoursePet 账号 scope 分家——否则换账号登录会预填上一个人的学号。
+                if sid.isEmpty, let saved = CampusStore.lastStudentIDForCurrentUser() {
                     sid = saved
                 }
                 withAnimation(.easeOut(duration: 0.35)) { appeared = true }
@@ -248,7 +249,7 @@ struct CampusLoginView: View {
         Task {
             do {
                 try await store.login(sid: u, pwd: p)
-                UserDefaults.standard.set(u, forKey: "campus.lastSid")
+                CampusStore.saveLastStudentIDForCurrentUser(u)
                 await MainActor.run {
                     busy = false
                     UINotificationFeedbackGenerator().notificationOccurred(.success)

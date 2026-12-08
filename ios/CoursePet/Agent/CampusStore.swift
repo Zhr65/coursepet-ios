@@ -10,6 +10,12 @@
 //
 // 解绑接口一律清空，并且要能真的清干净（Keychain 写 "-" 而不是删除条目——
 // 有些环境下 SecItemDelete 会静默失败，写空值更可靠，这与 JiaoWuStore 的处理一致）。
+//
+// ★ 多用户隔离（2026-12 补）：CoursePet 是发给很多同学用的，不是单机工具。
+//   本地数据集已经按 AuthStore.currentScope（u<id>@<host>）分家，校园凭据必须同步隔离，
+//   否则 A 同学绑定后 B 同学登录会读到 A 的学号密码和电费数据。
+//   做法：所有 Keychain account 都拼 scope 前缀；切账号/登出时用通知清内存状态。
+//   未登录（scope=nil）时用 "legacy" 桶，与 DataManager 的未隔离路径语义一致。
 import Foundation
 import Combine
 
@@ -18,11 +24,21 @@ final class CampusStore: ObservableObject {
 
     static let shared = CampusStore()
 
-    // MARK: - Keychain 账号
+    // MARK: - Keychain 账号（按用户 scope 隔离）
 
-    private static let credentialAccount = "campusCredential"   // "学号\n密码"
-    private static let sessionAccount = "campusSession"         // CampusSession JSON
-    private static let jwCredentialAccount = "campusJWCredential" // 教务学号\n密码（空教室用）
+    /// 当前数据域。nil = 未登录（沿用旧路径，与 DataManager 一致）。
+    /// 所有 Keychain 键都带这个前缀——换账号自动换桶，绝不串数据。
+    private static var scope: String {
+        AuthStore.currentScope ?? "legacy"
+    }
+    private static func scoped(_ base: String) -> String {
+        "\(scope).\(base)"
+    }
+    private static var credentialAccount: String   { scoped("campusCredential") }
+    private static var sessionAccount: String      { scoped("campusSession") }
+    private static var jwCredentialAccount: String { scoped("campusJWCredential") }
+
+    private var cancellables = Set<AnyCancellable>()
 
     // MARK: - 对外状态
 
@@ -58,6 +74,41 @@ final class CampusStore: ObservableObject {
 
     private init() {
         loadFromKeychain()
+
+        // 主账号登出 / 切换 → 校园态必须跟着切，否则会显示上一个用户的电费数据。
+        // 用通知而不是轮询：这两件事本来就有广播（见 CoursePetApp / AuthStore）。
+        NotificationCenter.default.publisher(for: .coursepetForceLogout)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.switchToCurrentScope()
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .coursepetAccountChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.switchToCurrentScope()
+            }
+            .store(in: &cancellables)
+    }
+
+    /// 账号切换后重新读当前 scope 对应的校园数据。
+    /// 先清空内存再读——即便新 scope 没绑定，也不能残留上一个人的会话。
+    private func switchToCurrentScope() {
+        session = nil
+        isLoggedIn = false
+        electricity = nil
+        card = nil
+        exams = []
+        grades = nil
+        textbooks = []
+        classrooms = []
+        textbookStockLoaded = false
+        lastError = nil
+        lastRefresh = .distantPast
+        loadFromKeychain()
+        if isLoggedIn {
+            Task { await refreshAll(force: true) }
+        }
     }
 
     // MARK: - 登录态读取
@@ -274,6 +325,18 @@ final class CampusStore: ObservableObject {
     /// 全部空闲（5 节都没课）
     var fullyFreeClassrooms: [CampusClassroom] {
         classrooms.filter { $0.freeSlots.allSatisfy { $0 } }
+    }
+
+    // MARK: - 上次学号（按用户隔离）
+
+    /// 记住上次填的学号，只预填学号不预填密码。
+    /// 键带 scope 前缀：换 CoursePet 账号不会看到别人的学号。
+    static func saveLastStudentIDForCurrentUser(_ sid: String) {
+        UserDefaults.standard.set(sid, forKey: scoped("campus.lastSid"))
+    }
+
+    static func lastStudentIDForCurrentUser() -> String? {
+        UserDefaults.standard.string(forKey: scoped("campus.lastSid"))
     }
 
     // MARK: - Keychain 底座

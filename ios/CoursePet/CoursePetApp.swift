@@ -6,6 +6,9 @@ import UserNotifications
 // 登出广播：设置页退出登录 → ContentView 强制重建回到登录页
 extension Notification.Name {
     static let coursepetForceLogout = Notification.Name("coursepet.forceLogout")
+    /// 数据集 scope 变化（换账号登录 / 冷启动对齐到新 id）→ 各缓存层清旧数据重读。
+    /// 校园凭据、作业/快递等按 scope 分家的数据都监听这个，避免串号。
+    static let coursepetAccountChanged = Notification.Name("coursepet.accountChanged")
     static let coursepetIntelligentModeChanged = Notification.Name("coursepet.intelligentModeChanged")
     // 登录页"未配置服务器 / 已配置服务器"点击 → ContentView 切到设置 tab
     static let coursepetOpenSettings = Notification.Name("coursepet.openSettings")
@@ -308,6 +311,9 @@ struct ContentView: View {
         DataManager.shared.switchDataset(scope: scope)
         // 同步指纹也跟着换人：否则新账号的课表指纹可能恰好等于上一个人的，被"没变化"跳过
         AgentRemoteClient.invalidateSyncState()
+        // 通知按 scope 分家的缓存层（校园凭据等）清旧数据、重读当前账号的。
+        // 放在 switchDataset 之后，保证监听方读到的已经是新 scope。
+        NotificationCenter.default.post(name: .coursepetAccountChanged, object: nil)
     }
 
     /// 启动时本地课表为空 → 静默从服务器拉回（不弹窗、不打扰；失败就保持空，用户仍可手动恢复）
