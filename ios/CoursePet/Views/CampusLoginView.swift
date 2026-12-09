@@ -218,8 +218,7 @@ struct CampusLoginView: View {
             }
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(GlassSurface(cornerRadius: 14, cheap: true)))
+        .background(GlassSurface(cornerRadius: 14, cheap: true))
     }
 
     private static let canList: [(icon: String, title: String)] = [

@@ -59,7 +59,7 @@ enum CainiaoSync {
     static func fetch(pages: Int = 2) async throws -> [CainiaoPackage] {
         var all: [CainiaoPackage] = []
         for page in 1...max(1, pages) {
-            let json = try await TaobaoMTop.call(listAPI, data: [
+            let json = try await TaobaoMTop.call(api: listAPI, data: [
                 "pageSize": pageSize,
                 "currentPage": page,
                 // 这两个参数的语义没公开文档，值是实测能拿到"带取件码 + 带动态信息"的组合

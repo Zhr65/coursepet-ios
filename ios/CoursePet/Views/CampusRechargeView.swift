@@ -176,8 +176,17 @@ struct CampusRechargeView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 11)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(selected ? Color.indigo.opacity(0.12) : GlassSurface(cornerRadius: 12, cheap: true)))
+            .background(
+                // 选中态是纯色、未选中是玻璃板：两者类型不同（Color vs View），
+                // 三元表达式拼不起来，改成 ZStack 叠放 + 不透明度切换。
+                ZStack {
+                    GlassSurface(cornerRadius: 12, cheap: true)
+                        .opacity(selected ? 0 : 1)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.indigo.opacity(0.12))
+                        .opacity(selected ? 1 : 0)
+                }
+            )
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(selected ? Color.indigo : Color.clear, lineWidth: 1.5))
         }

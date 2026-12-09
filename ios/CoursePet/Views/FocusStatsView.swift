@@ -53,8 +53,9 @@ struct FocusStatsCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
             .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(GlassSurface(cornerRadius: 20, cheap: true))
+                // GlassSurface 是 View 不是 ShapeStyle，不能当 .fill() 的参数；
+                // 它自己就按 cornerRadius 画圆角矩形，直接进 background 即可。
+                GlassSurface(cornerRadius: 20, cheap: true)
                     .matchedGeometryEffect(id: "focusStatsCard", in: namespace)
             )
         }
@@ -240,8 +241,7 @@ struct FocusStatsDetailView: View {
             }
         }
         .padding(16)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(GlassSurface(cornerRadius: 18, cheap: true)))
+        .background(GlassSurface(cornerRadius: 18, cheap: true))
     }
 
     private var todayTimeline: some View {
@@ -303,8 +303,7 @@ struct FocusStatsDetailView: View {
             }
         }
         .padding(16)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(GlassSurface(cornerRadius: 18, cheap: true)))
+        .background(GlassSurface(cornerRadius: 18, cheap: true))
     }
 
     // MARK: 工具

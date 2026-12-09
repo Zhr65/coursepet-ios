@@ -83,9 +83,17 @@ struct ClassroomSearchView: View {
                             }
                             .frame(width: 62)
                             .padding(.vertical, 8)
-                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(slot == i ? Color.indigo.opacity(0.14)
-                                      : GlassSurface(cornerRadius: 12, cheap: true)))
+                            .background(
+                                // 选中态是纯色、未选中是玻璃板：两者类型不同（Color vs View），
+                                // 三元表达式拼不起来，改成 ZStack 叠放 + 不透明度切换。
+                                ZStack {
+                                    GlassSurface(cornerRadius: 12, cheap: true)
+                                        .opacity(slot == i ? 0 : 1)
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(Color.indigo.opacity(0.14))
+                                        .opacity(slot == i ? 1 : 0)
+                                }
+                            )
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .stroke(slot == i ? Color.indigo : Color.clear, lineWidth: 1.5))
                         }

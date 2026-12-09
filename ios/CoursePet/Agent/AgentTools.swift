@@ -37,7 +37,7 @@ enum AgentToolRegistry {
                         .sorted { (ScheduleHelpers.timeToMinutes($0.startTime) ?? 0) < (ScheduleHelpers.timeToMinutes($1.startTime) ?? 0) }
                     guard !todays.isEmpty else { return "今天（周\(todayDow)）没有课，是空闲日。" }
                     let lines = todays.map { c in
-                        "\(c.startTime)-\(c.endTime) 《\(c.name)》\(c.location.isEmpty ? "教室未填" : "@\(c.location))")\(c.teacher.isEmpty ? "" : " · \(c.teacher)")"
+                        "\(c.startTime)-\(c.endTime) 《\(c.name)》\(c.location.isEmpty ? "教室未填" : "@\(c.location)")\(c.teacher.isEmpty ? "" : " · \(c.teacher)")"
                     }
                     return "今天是学期第\(week)周，周\(todayDow)。今日课程：\n" + lines.joined(separator: "\n")
                 }

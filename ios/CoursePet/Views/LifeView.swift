@@ -177,7 +177,7 @@ struct LifeView: View {
             HStack(spacing: 10) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        dataManager.toggleHomework(item.id)
+                        dataManager.toggleHomework(id: item.id)
                     }
                 } label: {
                     Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")

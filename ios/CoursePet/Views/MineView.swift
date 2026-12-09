@@ -112,8 +112,7 @@ struct MineView: View {
                     .foregroundColor(.secondary)
             }
             .padding(16)
-            .background(RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(GlassSurface(cornerRadius: 20, cheap: true)))
+            .background(GlassSurface(cornerRadius: 20, cheap: true))
         }
         .buttonStyle(.plain)
     }
@@ -128,8 +127,7 @@ struct MineView: View {
             }
         }
         .padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(GlassSurface(cornerRadius: 18, cheap: true)))
+        .background(GlassSurface(cornerRadius: 18, cheap: true))
     }
     private func entryRow(icon: String, tint: Color, title: String,
                           subtitle: String, action: @escaping () -> Void) -> some View {

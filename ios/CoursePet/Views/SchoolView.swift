@@ -138,8 +138,7 @@ struct SchoolView: View {
                     }
                 }
                 .padding(16)
-                .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(GlassSurface(cornerRadius: 16, cheap: true)))
+                .background(GlassSurface(cornerRadius: 16, cheap: true))
                 .padding(.horizontal, 24)
                 .padding(.top, 10)
 
