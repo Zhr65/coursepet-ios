@@ -25,10 +25,14 @@ on:
 permissions:
   contents: write
 
-# 同一时间只跑一个构建，新推送自动取消排队中的旧构建
+# 同一分支只跑一个构建。
+# 注意不要用 cancel-in-progress: true —— 配合 github.ref 作 group 时，
+# 首个运行有概率被判为「与自身并发」直接 cancel（实测本 workflow 触发后
+# 4 秒即 cancelled、没有任何步骤记录）。这里留 false：新推送排队等前一个
+# 跑完即可，构建本身只有十几分钟，没必要抢。
 concurrency:
   group: ios-build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
