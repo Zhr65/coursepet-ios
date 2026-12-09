@@ -1,0 +1,224 @@
+# CoursePet iOS - GitHub Actions 构建配置
+#
+# 为什么有这个文件：Codemagic 免费版每月 500 分钟 macOS 额度，一次构建 25-50 分钟，
+# 且免费队列经常排队几十分钟才给机器（表现为状态一直 waiting、所有步骤灰色）。
+# 本仓库是 public，GitHub Actions 对 public 仓库的 macOS runner 完全免费且不限分钟数，
+# 排队通常 1-5 分钟，作为主通道更稳。
+#
+# 产物与 Codemagic 完全一致（SideKite / SideStore / AltStore 通用）：
+#   IPA    https://github.com/Zhr65/coursepet-ios/releases/latest/download/CoursePet.ipa
+#   软件源 https://github.com/Zhr65/coursepet-ios/releases/latest/download/apps.json
+#   图标   https://github.com/Zhr65/coursepet-ios/releases/latest/download/icon.png
+#
+# 手机端添加软件源（国内需加速前缀）：
+#   https://gh-proxy.com/https://github.com/Zhr65/coursepet-ios/releases/latest/download/apps.json
+
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  # 支持手动重跑：仓库 Actions 页面 → 选中本 workflow → Run workflow
+  workflow_dispatch:
+
+# 发布 Release 需要写权限
+permissions:
+  contents: write
+
+# 同一时间只跑一个构建，新推送自动取消排队中的旧构建
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 构建免签名 IPA 并发布
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # 1. 安装 XcodeGen（从 project.yml 生成 .xcodeproj）
+      #    runner 镜像通常自带，带了就跳过，省 1-2 分钟
+      - name: 安装 XcodeGen
+        run: |
+          if command -v xcodegen >/dev/null 2>&1; then
+            echo "xcodegen 已安装：$(xcodegen --version)"
+          else
+            brew install xcodegen
+          fi
+
+      # 2. 生成 Xcode 工程（自动拉取 SSZipArchive 依赖）
+      - name: 生成 Xcode 工程
+        run: |
+          cd ios
+          xcodegen generate
+          ls -d *.xcodeproj
+
+      # 2.5 注入构建号：时间戳写进版本号，设置页「数据」分组可见，
+      #     用来一眼识别手机上装的到底是哪次构建的包（排查「装没装对包」）。
+      #     APP_VERSION 用纯数字第三段（1.0.202612100130），保证软件源比较版本时
+      #     新版 > 旧版恒成立。时区固定 Asia/Shanghai，与 Codemagic 那边的口径一致。
+      - name: 注入构建号
+        run: |
+          export TZ='Asia/Shanghai'
+          BUILD_ID=$(date +%Y%m%d-%H%M)
+          APP_VERSION="1.0.$(date +%Y%m%d%H%M)"
+          RELEASE_TAG="build-$(date +%Y%m%d-%H%M%S)"
+
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_ID" ios/CoursePet/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" ios/CoursePet/Info.plist
+
+          mkdir -p build
+          echo "APP_VERSION=$APP_VERSION" > build/app_version.env
+
+          echo "BUILD_ID=$BUILD_ID" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+
+          echo "== 本次构建号: $BUILD_ID / 版本 $APP_VERSION / tag $RELEASE_TAG =="
+
+      # 3. 构建（免签名；用 build 而非 archive，产物路径更可靠）
+      - name: 构建 App（免签名）
+        run: |
+          cd ios
+          mkdir -p ../build
+          set -o pipefail
+          xcodebuild \
+            -project CoursePet.xcodeproj \
+            -scheme CoursePet \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ../build/derived \
+            build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            -quiet \
+            2>&1 | tee ../build/build.log | tail -5
+          rc=${PIPESTATUS[0]}
+          echo "════════ 编译错误摘要（失败时贴给我）════════"
+          grep -E "error:" ../build/build.log | sort -u | head -50 || true
+          exit $rc
+
+      # 4. 打包为未签名 IPA（Payload 结构）
+      - name: 打包 IPA
+        run: |
+          APP=build/derived/Build/Products/Release-iphoneos/CoursePet.app
+          if [ ! -d "$APP" ]; then
+            echo "ERROR: 未找到 CoursePet.app"
+            find build -name "*.app" -maxdepth 6
+            exit 1
+          fi
+          rm -rf build/Payload build/CoursePet-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          echo "== App 大小 =="
+          du -sh build/Payload/CoursePet.app
+          cd build
+          zip -qry CoursePet-unsigned.ipa Payload
+          echo "== IPA 内容预览 =="
+          unzip -l CoursePet-unsigned.ipa | head -20
+
+      # 5. 生成软件源 apps.json（AltStore 规范，SideKite / SideStore / AltStore 通用）
+      #    注意：Python 代码用 cat 写入独立文件再执行，不用 heredoc。
+      #    YAML 块标量会给每行加缩进，heredoc 的结束标记要求顶格，两者冲突
+      #    （GitHub Actions 里表现为 "unexpected end of file"）。
+      - name: 生成 apps.json
+        run: |
+          cd build
+          cat > gen_source.py << 'PYEOF'
+          import datetime, json, os
+
+          repo = "Zhr65/coursepet-ios"
+          version = os.environ["APP_VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+
+          # gh-proxy.com：实测对大文件（100MB IPA）更稳，ghproxy.net 在手机端易卡死
+          proxy = "https://gh-proxy.com/"
+          base = f"https://github.com/{repo}/releases/latest/download"
+          ipa_url = proxy + f"{base}/CoursePet.ipa"
+          source_url = proxy + f"{base}/apps.json"
+          icon_url = proxy + f"{base}/icon.png"
+
+          size = os.path.getsize("CoursePet-unsigned.ipa")
+          now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          app = {
+              "name": "CoursePet",
+              "bundleIdentifier": "com.coursepet.app",
+              "appID": "com.coursepet.app",
+              "developerName": "Zhr65",
+              "subtitle": "课表宠物管家",
+              "localizedDescription": "课表、作业、快递、记账与 AI 宠物管家。",
+              "iconURL": icon_url,
+              "tintColor": "6366F1",
+              "category": "utilities",
+              "versions": [{
+                  "version": version,
+                  "date": now,
+                  "localizedDescription": f"自动构建 {tag}",
+                  "downloadURL": ipa_url,
+                  "size": size,
+                  "minOSVersion": "16.1",
+              }],
+          }
+          source = {
+              "name": "CoursePet",
+              "identifier": "com.coursepet.app.source",
+              "sourceURL": source_url,
+              "iconURL": icon_url,
+              "website": f"https://github.com/{repo}",
+              "tintColor": "6366F1",
+              "apps": [app],
+          }
+          with open("apps.json", "w", encoding="utf-8") as f:
+              json.dump(source, f, ensure_ascii=False, indent=2)
+
+          print("apps.json 已生成，版本", version)
+          print("IPA 大小", size, "字节")
+          PYEOF
+          # heredoc 写入时每行带着 YAML 缩进，Python 会因意外缩进报错，
+          # 用 sed 去掉每行开头统一的 10 个空格。
+          sed -i '' 's/^          //' gen_source.py
+          python3 gen_source.py
+          cat apps.json
+
+      # 6. 发布到 GitHub Release（固定 asset 名，保证 latest 直链永远有效）
+      - name: 发布到 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          mkdir -p build/dist
+          cp build/CoursePet-unsigned.ipa build/dist/CoursePet.ipa
+          cp build/apps.json              build/dist/apps.json
+          cp ios/AltIcons/PetIcon9.png    build/dist/icon.png
+
+          SOURCE_URL="https://gh-proxy.com/https://github.com/Zhr65/coursepet-ios/releases/latest/download/apps.json"
+          IPA_URL="https://gh-proxy.com/https://github.com/Zhr65/coursepet-ios/releases/latest/download/CoursePet.ipa"
+
+          gh release create "$RELEASE_TAG" \
+            build/dist/CoursePet.ipa \
+            build/dist/apps.json \
+            build/dist/icon.png \
+            --title "CoursePet $APP_VERSION" \
+            --notes "自动构建产物（未签名 IPA，用 SideKite / SideStore 等工具本地签名安装）
+
+          - 软件源：$SOURCE_URL
+          - IPA 直链：$IPA_URL
+          - 构建号：$BUILD_ID"
+
+          echo "════════ 发布完成 ════════"
+          echo "软件源: $SOURCE_URL"
+          echo "IPA:    $IPA_URL"
+
+      # 7. 失败时把编译日志作为 artifact，方便排查
+      - name: 上传构建日志（仅失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build/build.log
+          retention-days: 7
