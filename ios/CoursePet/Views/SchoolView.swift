@@ -19,6 +19,7 @@ struct SchoolView: View {
     @State private var showRecharge = false
     @State private var showPayCode = false
     @State private var showExams = false
+    @State private var showShower = false     // 洗浴详情（趣智余额 + 倒计时）
     @State private var rechargeTarget: RechargeTarget = .electricity
 
     /// 充值目标：电费 / 校园卡，两个走不同接口
@@ -73,6 +74,9 @@ struct SchoolView: View {
             }
             .sheet(isPresented: $showExams) {
                 CampusExamListSheet()
+            }
+            .sheet(isPresented: $showShower) {
+                ShowerPanelView()
             }
         }
         .task {
@@ -354,8 +358,8 @@ struct SchoolView: View {
 
             HStack(spacing: 10) {
                 lifeCard(icon: "shower.fill", tint: .cyan, title: "洗浴",
-                         subtitle: "趣智 · 扫码即用") {
-                    CampusQRRouter.shared.begin(target: .shower)
+                         subtitle: "趣智 · 余额与倒计时") {
+                    showShower = true
                 }
                 lifeCard(icon: "washer.fill", tint: .blue, title: "洗衣",
                          subtitle: "U净 · 查空机") {
