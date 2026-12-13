@@ -197,19 +197,41 @@ final class CampusStore: ObservableObject {
         let dm = DataManager.shared
         var existing = dm.courses
         var addedCount = 0
+        var changed = false
         for c in remote {
             if let idx = existing.firstIndex(where: {
                 $0.name == c.name
                     && $0.dayOfWeek == c.dayOfWeek
                     && $0.startTime == c.startTime
             }) {
-                existing[idx] = c          // 教务为准，覆盖旧值
+                // 教务为准覆盖。判定"是否有变化"只比业务字段——
+                // Course 的 Equatable 是合成的，含 id；而 id 每轮都是新 UUID，
+                // 直接 != 会恒为 true，导致每次刷新都白写一次盘。
+                let o = existing[idx]
+                let same = o.teacher == c.teacher
+                    && o.location == c.location
+                    && o.startTime == c.startTime
+                    && o.endTime == c.endTime
+                    && o.startWeek == c.startWeek
+                    && o.endWeek == c.endWeek
+                    && o.weekParity == c.weekParity
+                if !same {
+                    // 保留原 id：id 变了会让 Live Activity / 提醒重建，没必要
+                    var merged = c
+                    merged.id = o.id
+                    existing[idx] = merged
+                    changed = true
+                }
             } else {
                 existing.append(c)
                 addedCount += 1
+                changed = true
             }
         }
-        if addedCount > 0 || existing.count != dm.courses.count {
+        // 注意：不能只判 addedCount>0。如果这一轮纯粹是"覆盖已有课的字段"
+        //（比如换教室、改周次），addedCount 是 0、数量也没变，但内容确实更新了，
+        // 漏掉就会把教务的最新值丢掉。
+        if changed {
             dm.replaceCourses(existing)
         }
         lastScheduleSync = Date()

@@ -36,22 +36,36 @@ enum BackupManager {
         let fm = FileManager.default
         var files: [String: String] = [:]
 
-        let docs = StorageLocation.documentsDirectory
-        if let items = try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil) {
-            for url in items where url.pathExtension.lowercased() == "json" {
-                if let data = try? Data(contentsOf: url) {
-                    files[url.lastPathComponent] = data.base64EncodedString()
-                }
+        // 要扫的候选目录。注意不能只扫 StorageLocation.documentsDirectory（根）：
+        // 登录用户的数据实际落在 <根>/users/<scope>/ 里（见 DataManager.containerDirectory），
+        // 只扫根目录会让「登录状态下导出的备份根本没有课表 JSON」——用户导入后
+        // 课表看着还在（多半来自 UserDefaults 的镜像），但其它 JSON 数据全丢。
+        var dirs: [URL] = [StorageLocation.documentsDirectory]
+        let base = StorageLocation.documentsDirectory
+        let usersRoot = base.appendingPathComponent("users", isDirectory: true)
+        if let scopeDirs = try? fm.contentsOfDirectory(at: usersRoot,
+                                                       includingPropertiesForKeys: nil) {
+            for d in scopeDirs where d.hasDirectoryPath {
+                dirs.append(d)
+                // 每个账号目录下还可能有 Documents 子层，一并收
+                let nested = d.appendingPathComponent("Documents", isDirectory: true)
+                if fm.fileExists(atPath: nested.path) { dirs.append(nested) }
             }
         }
-        // 本地降级目录也扫一遍：App Group 半失效时 saveJSON 会把数据写到这里，
-        // 不扫会导致"实际生效的数据反而没进备份"
+        // 本地降级目录（App Group 半失效时 saveJSON 会写这里）
         let localFallback = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AppData", isDirectory: true)
-        if localFallback != docs,
-           let items = try? fm.contentsOfDirectory(at: localFallback, includingPropertiesForKeys: nil) {
+        if !dirs.contains(localFallback) { dirs.append(localFallback) }
+
+        for dir in dirs {
+            guard let items = try? fm.contentsOfDirectory(at: dir,
+                                                          includingPropertiesForKeys: nil) else {
+                continue
+            }
             for url in items where url.pathExtension.lowercased() == "json" {
-                if let data = try? Data(contentsOf: url) {
+                guard let data = try? Data(contentsOf: url) else { continue }
+                // 同名文件以先扫到的为准（根目录优先），避免子目录覆盖主数据
+                if files[url.lastPathComponent] == nil {
                     files[url.lastPathComponent] = data.base64EncodedString()
                 }
             }
@@ -167,16 +181,39 @@ enum BackupManager {
         }
 
         let fm = FileManager.default
-        // App Group 不可用时走本地兜底目录，与数据实际存储位置保持一致
-        let docs = StorageLocation.documentsDirectory
+        // 写回"当前实际生效"的目录，与 DataManager.containerDirectory 保持一致：
+        // 未登录 = StorageLocation.documentsDirectory（根）；
+        // 已登录 = <根>/users/<scope>/。
+        // 只写根目录时，登录用户恢复完读的还是自己 scope 下的旧文件，等于没恢复。
+        let docsBase = StorageLocation.documentsDirectory
+        var writeDirs: [URL] = [docsBase]
+        if let scope = DataManager.activeScope {
+            let scoped = docsBase
+                .appendingPathComponent("users", isDirectory: true)
+                .appendingPathComponent(scope, isDirectory: true)
+            try? fm.createDirectory(at: scoped, withIntermediateDirectories: true)
+            writeDirs.insert(scoped, at: 0)   // scope 目录优先，根目录兜底
+            let nested = scoped.appendingPathComponent("Documents", isDirectory: true)
+            try? fm.createDirectory(at: nested, withIntermediateDirectories: true)
+            writeDirs.insert(nested, at: 0)
+        }
 
         // 1. 写回 JSON 文件（JSONSerialization 下 Data 自动转 base64 还原为 Data；
         //    若是纯 base64 字符串形式也兜底支持）
         for (name, value) in files {
+            let data: Data?
             if let d = value as? Data {
-                try? d.write(to: docs.appendingPathComponent(name), options: .atomic)
-            } else if let base64 = value as? String, let d = Data(base64Encoded: base64) {
-                try? d.write(to: docs.appendingPathComponent(name), options: .atomic)
+                data = d
+            } else if let base64 = value as? String {
+                data = Data(base64Encoded: base64)
+            } else {
+                data = nil
+            }
+            guard let data else { continue }
+            // 同时写进所有候选目录：恢复时无法确定这份备份当初是从哪一层导出的，
+            // 全写一遍才能保证 DataManager 无论读哪层都拿到新数据。
+            for dir in writeDirs {
+                try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
             }
         }
 
@@ -185,8 +222,18 @@ enum BackupManager {
         // 若当前没有 App Group 权限，targetDefaults 就是 standard；两者可能不同实例，
         // 所以有 scope 前缀的键要按备份里的原样写进两个地方，保证恢复后读得到。
         let standard = UserDefaults.standard
+        // 当前登录账号的 scope。备份文件可能是别人的（或换号前导出的），
+        // 里面带 "<别人的scope>/key" 的键绝不能写进本机，否则 A 的宠物等级/专注
+        // 记录会串到 B 账号头上。只保留：无 scope 的全局键 + 当前 scope 的键。
+        let currentScope = DataManager.activeScope
         for (key, value) in groupDefaults {
             if key.hasPrefix("NS") || key.hasPrefix("Apple") { continue } // 跳过系统键
+            if let slash = key.firstIndex(of: "/") {
+                let keyScope = String(key[key.startIndex..<slash])
+                // 带 scope 的键：只接受当前账号的；未登录（scope=nil）时一律跳过，
+                // 避免把某个账号的数据落到全局命名空间。
+                guard let currentScope, keyScope == currentScope else { continue }
+            }
             targetDefaults.set(value, forKey: key)
             if targetDefaults !== standard { standard.set(value, forKey: key) }
         }

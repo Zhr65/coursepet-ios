@@ -11,15 +11,10 @@ struct FocusLiveActivity: Widget {
             // 用系统默认底色（灰）填满，于是胶囊外面多出一圈"长方形灰框"。
             // 正确姿势是给内容套 containerBackground —— 系统据此把整块背景接管，
             // 外边距不再单独上色，露出来的就是内容自己的形状。
-            VStack(spacing: 10) {
-                focusBanner(context)
-                controls(context)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .containerBackground(for: .activity) {
-                Color.clear
-            }
+            //
+            // 注意：containerBackground(for: .activity) 是 iOS 16.2+ 的 API，
+            // 而本项目 deploymentTarget 是 16.1，直接调会编译失败，故做可用性分支。
+            bannerContent(context)
         } dynamicIsland: { context in
             DynamicIsland {
                 // ── 展开区：宠物 + 任务名 + 正计时 ──
@@ -82,6 +77,37 @@ struct FocusLiveActivity: Widget {
                 )
             }
         }
+    }
+
+    /// 锁屏横幅内容。
+    ///
+    /// 灰框成因：Live Activity 卡片自带一层系统底色（默认深灰），
+    /// 内容用 padding 留白后，留白区域露出那层底色，看上去就像胶囊外套了个矩形框。
+    ///
+    /// 解法分两级：
+    ///   · iOS 16.2+ → containerBackground(for: .activity)，由系统接管整块背景，
+    ///     留白不再单独上色（这是官方推荐路径，17.x 上走这条）
+    ///   · iOS 16.1 → activityBackgroundTint(.clear) 清掉卡片底色
+    /// 编译目标仍是 16.1，所以必须做 availability 分支，否则编译不过。
+    @ViewBuilder
+    private func bannerContent(_ context: ActivityViewContext<FocusActivityAttributes>) -> some View {
+        if #available(iOS 16.2, *) {
+            bannerBody(context)
+                .containerBackground(for: .activity) { Color.clear }
+        } else {
+            bannerBody(context)
+                .activityBackgroundTint(Color.clear)
+        }
+    }
+
+    @ViewBuilder
+    private func bannerBody(_ context: ActivityViewContext<FocusActivityAttributes>) -> some View {
+        VStack(spacing: 10) {
+            focusBanner(context)
+            controls(context)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     /// 正计时文本：系统驱动，暂停时用 pauseTime 停住

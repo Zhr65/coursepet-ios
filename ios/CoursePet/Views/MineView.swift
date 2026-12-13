@@ -12,6 +12,9 @@ import SwiftUI
 
 struct MineView: View {
     @EnvironmentObject var dataManager: DataManager
+    /// 订阅 FocusStore：概览条要显示「今日专注分钟」，不订阅的话
+    /// 专注结束后回到本页数字还是旧的（body 里的计算属性不会自己重算）。
+    @ObservedObject private var focusStore = FocusStore.shared
     /// 极简模式：隐藏 AI 相关入口
     let intelligentMode: Bool
     /// 跳去设置（父级负责切 tab）
@@ -86,7 +89,7 @@ struct MineView: View {
     // 上滑之后下面是大片空白。这里补一排真正有意义的数据，让首屏信息密度立起来：
     // 本周课程数、今日专注时长、宠物亲密度。
     private var statStrip: some View {
-        let today = FocusStore.shared.todaySummary()
+        let today = focusStore.todaySummary()
         let weekCourses = dataManager.courses.count
         return HStack(spacing: 10) {
             statCell(value: "\(weekCourses)", unit: "门",
