@@ -7,11 +7,19 @@ struct FocusLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: FocusActivityAttributes.self) { context in
             // ── 锁屏横幅 ──
+            // 这里曾经是 .padding(15) 直接贴内容：iOS 会把 Activity 卡片的外边距
+            // 用系统默认底色（灰）填满，于是胶囊外面多出一圈"长方形灰框"。
+            // 正确姿势是给内容套 containerBackground —— 系统据此把整块背景接管，
+            // 外边距不再单独上色，露出来的就是内容自己的形状。
             VStack(spacing: 10) {
                 focusBanner(context)
                 controls(context)
             }
-            .padding(15)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .containerBackground(for: .activity) {
+                Color.clear
+            }
         } dynamicIsland: { context in
             DynamicIsland {
                 // ── 展开区：宠物 + 任务名 + 正计时 ──

@@ -241,6 +241,68 @@ actor CampusAPI {
         return (amounts, methods)
     }
 
+    /// 课表。/api/v2/academic/schedule 返回本学期全部课程，字段与教务页一致。
+    /// 登录成功后由 CampusStore 自动调用，把结果并进本地课表——
+    /// 用户不必再走「设置 → 导入学校课表」那条 WebView 手点流程。
+    func fetchSchedule(token: String) async throws -> [Course] {
+        let raw = try await callXllite(path: "/api/v2/academic/schedule",
+                                       payload: ["accessToken": token])
+        guard let raw else { return [] }
+        // 兼容四种常见外壳：{courses:[...]} / {schedule:[...]} / {list:[...]} / 直接是数组
+        var arr: [[String: Any]] = []
+        if let dict = raw as? [String: Any] {
+            if let a = dict["courses"] as? [[String: Any]] { arr = a }
+            else if let a = dict["schedule"] as? [[String: Any]] { arr = a }
+            else if let a = dict["list"] as? [[String: Any]] { arr = a }
+            else if let a = dict["data"] as? [[String: Any]] { arr = a }
+        } else if let a = raw as? [[String: Any]] {
+            arr = a
+        }
+        guard !arr.isEmpty else { return [] }
+
+        var out: [Course] = []
+        for item in arr {
+            guard let name = (item["courseName"] as? String)
+                    ?? (item["name"] as? String), !name.isEmpty else { continue }
+            let day = (item["dayOfWeek"] as? Int)
+                ?? (item["weekday"] as? Int)
+                ?? (item["day"] as? Int) ?? 0
+            guard (1...7).contains(day) else { continue }
+            let c = Course(
+                id: (item["id"] as? String) ?? UUID().uuidString,
+                name: name,
+                teacher: (item["teacher"] as? String) ?? "",
+                location: (item["location"] as? String)
+                    ?? (item["classroom"] as? String) ?? "",
+                dayOfWeek: day,
+                startTime: Self.hhmm(item["startTime"] as? String) ?? "08:00",
+                endTime: Self.hhmm(item["endTime"] as? String) ?? "09:40",
+                startWeek: (item["startWeek"] as? Int) ?? 1,
+                endWeek: (item["endWeek"] as? Int) ?? 16,
+                weekParity: Self.parity(item["parity"] as? String))
+            // color 不传：Course.init 会按 dayOfWeek 自动调色板取色
+            out.append(c)
+        }
+        return out
+    }
+
+    /// "HH:mm" / "08:00:00" / "8:00" 都归一到 "HH:mm"
+    private static func hhmm(_ s: String?) -> String? {
+        guard let s, !s.isEmpty else { return nil }
+        let parts = s.split(separator: ":")
+        guard parts.count >= 2,
+              let h = Int(parts[0]), let m = Int(parts[1]) else { return nil }
+        return String(format: "%02d:%02d", h, m)
+    }
+
+    private static func parity(_ s: String?) -> WeekParity {
+        switch (s ?? "").lowercased() {
+        case "single", "odd": return .single
+        case "double", "even": return .double
+        default: return .both
+        }
+    }
+
     /// 考试。补考标记由 makeupGrades 匹配得出——这是教务页面要翻两页才看得到的信息。
     func fetchExams(token: String) async throws -> [CampusExam] {
         let raw = try await callXllite(path: "/api/v2/academic/exams",

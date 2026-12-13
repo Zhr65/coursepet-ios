@@ -9,8 +9,23 @@ import Foundation
 enum BackupManager {
     private static let payloadVersion = 1
 
-    /// 备份覆盖的 UserDefaults 键前缀（App Group 降级到 standard 时过滤系统键）
-    private static let backupKeyPrefixes = ["pet.", "settings.", "focus.", "semester."]
+    /// 备份覆盖的 UserDefaults 键前缀（App Group 降级到 standard 时过滤系统键）。
+    /// 注意 scope：未登录时 key 原样存储，登录后是「<scope>/<key>」，所以前缀匹配
+    /// 必须同时覆盖两种形态——否则登录用户的宠物等级、AI 记忆全部漏出备份。
+    private static let backupKeyPrefixes = [
+        "pet.", "settings.", "focus.", "semester.", "agent.", "campus.", "parcel."
+    ]
+
+    /// key 是否属于备份范围：直接前缀，或「scope/key」形式里 key 部分命中前缀。
+    private static func isBackupKey(_ key: String) -> Bool {
+        if backupKeyPrefixes.contains(where: { key.hasPrefix($0) }) { return true }
+        // scope 形如 "202401130045/"，取斜杠后的部分再判
+        if let slash = key.firstIndex(of: "/") {
+            let body = String(key[key.index(after: slash)...])
+            return backupKeyPrefixes.contains(where: { body.hasPrefix($0) })
+        }
+        return false
+    }
 
     // MARK: - 导出
     /// 生成备份 JSON（分享前写入临时文件）
@@ -47,7 +62,14 @@ enum BackupManager {
         //    JSONSerialization 遇到它们会抛 OC 异常（Swift try 接不住 → 直接 SIGABRT 闪退）
         var groupDefaults: [String: Any] = [:]
         for (key, value) in StorageLocation.defaults.dictionaryRepresentation()
-        where backupKeyPrefixes.contains(where: { key.hasPrefix($0) }) {
+        where isBackupKey(key) {
+            if let safe = jsonSafeValue(value) { groupDefaults[key] = safe }
+        }
+        // standard 里也存了一份 AI 记忆 / 设置（未启用 App Group 时走的就是这里）。
+        // 老实现只从 StorageLocation.defaults 读，导致「没签进去 App Group」的用户
+        // 导出备份后 AI 长期记忆、对话记录全丢——用户实测反馈的正是这个。
+        for (key, value) in UserDefaults.standard.dictionaryRepresentation()
+        where isBackupKey(key) && groupDefaults[key] == nil {
             if let safe = jsonSafeValue(value) { groupDefaults[key] = safe }
         }
 
@@ -55,8 +77,19 @@ enum BackupManager {
         var standardDefaults: [String: Any] = [:]
         standardDefaults["achievement_ids"] = UserDefaults.standard.stringArray(forKey: "achievement_ids") ?? []
 
+        // 4. AI 对话记录：存在主 App 沙盒 Documents/agent_chat_history.json，
+        //    既不在 StorageLocation.documentsDirectory（App Group）里、也不是 UserDefaults，
+        //    老备份完全扫不到它——用户导入备份后「对话记录」是空的，就是这个原因。
+        //    这里单独取一份放进 payload 的独立字段，恢复时写回原位。
+        var aiChatHistory: String?
+        let sandboxDocs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let chatURL = sandboxDocs.appendingPathComponent("agent_chat_history.json")
+        if let d = try? Data(contentsOf: chatURL) {
+            aiChatHistory = d.base64EncodedString()
+        }
+
         let formatter = ISO8601DateFormatter()
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "app": "coursepet",
             "version": payloadVersion,
             "exportedAt": formatter.string(from: Date()),
@@ -64,6 +97,7 @@ enum BackupManager {
             "groupDefaults": groupDefaults,
             "standardDefaults": standardDefaults
         ]
+        if let aiChatHistory { payload["aiChatHistory"] = aiChatHistory }
         return try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
     }
 
@@ -148,18 +182,31 @@ enum BackupManager {
 
         // 2. 写回 UserDefaults（App Group 不可用时写 standard，与 StorageLocation 一致）
         let targetDefaults = StorageLocation.defaults
+        // 若当前没有 App Group 权限，targetDefaults 就是 standard；两者可能不同实例，
+        // 所以有 scope 前缀的键要按备份里的原样写进两个地方，保证恢复后读得到。
+        let standard = UserDefaults.standard
         for (key, value) in groupDefaults {
             if key.hasPrefix("NS") || key.hasPrefix("Apple") { continue } // 跳过系统键
             targetDefaults.set(value, forKey: key)
+            if targetDefaults !== standard { standard.set(value, forKey: key) }
         }
 
-        // 3. 成就
+        // 3. AI 对话记录写回主沙盒 Documents（导出时单独取出的那一份）
+        if let b64 = obj["aiChatHistory"] as? String,
+           let d = Data(base64Encoded: b64) {
+            let sandboxDocs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            try? d.write(to: sandboxDocs.appendingPathComponent("agent_chat_history.json"),
+                         options: .atomic)
+            AgentChatArchive.invalidateCache()
+        }
+
+        // 4. 成就
         if let std = obj["standardDefaults"] as? [String: Any],
            let achievements = std["achievement_ids"] as? [String] {
             UserDefaults.standard.set(achievements, forKey: "achievement_ids")
         }
 
-        // 4. 重载内存镜像（DataManager / FocusStore 都在主线程）
+        // 5. 重载内存镜像（DataManager / FocusStore 都在主线程）
         Task { @MainActor in
             DataManager.shared.reloadAll()
             FocusStore.shared.reload()

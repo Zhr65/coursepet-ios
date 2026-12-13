@@ -195,6 +195,13 @@ struct InviteManagerView: View {
         loading = true
         errorMessage = nil
         defer { loading = false }
+        // 服务器模式没配置时 baseURL 是空串，URL(string:) 拿到空字符串会直接抛
+        // URLError.unsupportedURL，界面上就是那句看不懂的 "unsupported URL"。
+        // 这里提前拦住，换成用户能行动的说明。
+        guard !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            errorMessage = "还没配置服务器地址。邀请码是服务器端功能，请先到「设置 → AI 管家 → 服务器模式」填入服务器地址。"
+            return
+        }
         do {
             invites = try await InviteAPI.list(baseURL: baseURL)
         } catch {

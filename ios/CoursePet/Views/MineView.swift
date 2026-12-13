@@ -27,6 +27,7 @@ struct MineView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         profileHeader
+                        statStrip
                         if intelligentMode {
                             aiEntryCard
                         }
@@ -79,6 +80,52 @@ struct MineView: View {
         .padding(.vertical, 8)
     }
 
+    // MARK: ①·b 概览条
+    //
+    // 用户反馈「这一页看起来好空」——原布局只有头像 + 一张 AI 卡 + 一行设置，
+    // 上滑之后下面是大片空白。这里补一排真正有意义的数据，让首屏信息密度立起来：
+    // 本周课程数、今日专注时长、宠物亲密度。
+    private var statStrip: some View {
+        let today = FocusStore.shared.todaySummary()
+        let weekCourses = dataManager.courses.count
+        return HStack(spacing: 10) {
+            statCell(value: "\(weekCourses)", unit: "门",
+                     label: "课程", icon: "books.vertical.fill", tint: .blue)
+            statCell(value: "\(today.minutes)", unit: "分",
+                     label: "今日专注", icon: "timer", tint: .orange)
+            statCell(value: "\(dataManager.petAffection)", unit: "",
+                     label: "亲密度", icon: "heart.fill", tint: .pink)
+        }
+    }
+
+    private func statCell(value: String, unit: String, label: String,
+                          icon: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(tint)
+                Text(label)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(value)
+                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                    .foregroundColor(.primary)
+                if !unit.isEmpty {
+                    Text(unit)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(GlassSurface(cornerRadius: 16, cheap: true))
+    }
+
     // MARK: ② AI 入口（智能模式才有）
 
     /// 一张大卡直达对话。用大卡而不是列表行：
@@ -113,6 +160,8 @@ struct MineView: View {
             }
             .padding(16)
             .background(GlassSurface(cornerRadius: 20, cheap: true))
+            // 同上：整卡可点，不能只有图标和文字能点中
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -151,6 +200,10 @@ struct MineView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
+            // 关键：Spacer 撑开的中间区域是透明的，SwiftUI 默认不把它算进点击范围，
+            // 结果只有图标和文字能点中，行里大片留白点了没反应。
+            // contentShape(Rectangle()) 把整行声明为命中区域。
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

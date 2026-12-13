@@ -399,6 +399,22 @@ class DataManager: ObservableObject {
         Self.onCoursesChanged?()
     }
 
+    /// 用一批课程整体替换（登录学校账号后自动同步课表用）。
+    /// 与 clearCourses 的区别：这不是"用户主动清空"，不能打 clearedByUser 标记，
+    /// 否则之后冷启动会跳过服务器恢复。
+    func replaceCourses(_ newCourses: [Course]) {
+        guard !newCourses.isEmpty else { return }
+        // 先清 clearedByUser 标记：用户重新登录并同步了课表，说明他要课表
+        userDefaults?.removeObject(forKey: Keys.coursesClearedAt.key)
+        UserDefaults.standard.removeObject(forKey: Keys.coursesClearedAt.key)
+        courses = newCourses
+        allowEmptyWrite = true
+        savePublishedState()
+        allowEmptyWrite = false
+        Self.onCoursesChanged?()
+        Self.onStateSaved?()
+    }
+
     /// 清空全部课程数据（保留宠物与设置），并通知界面刷新
     func clearCourses() {
         courses = []

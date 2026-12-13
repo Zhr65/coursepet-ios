@@ -39,6 +39,12 @@ enum AgentChatArchive {
         return items
     }
 
+    /// 备份恢复后调用：磁盘文件已被整体替换，必须丢掉进程内缓存，
+    /// 否则界面读到的还是恢复前那份（表现为「导入了但对话记录还是空的」）。
+    static func invalidateCache() {
+        cache = nil
+    }
+
     /// 追加一条消息（引擎每轮 user 发送 / assistant 最终回答时调用）。
     /// 会话不存在则创建（标题取第一句用户消息），最近的会话排最前。
     static func record(sessionID: UUID, role: String, text: String) {

@@ -125,7 +125,17 @@ enum SchoolCatalog {
       }
       // 全角括号转半角：周次/节次行两种写法都见过
       function clean(s){ return (s || '').replace(/\s+/g, ' ').replace(/（/g, '(').replace(/）/g, ')').trim(); }
-      function isWeek(line){ return /\d[\d,\-]*\s*周/.test(line); }
+      // 周次行判定。除了最常见的「1-16周」，还要认下面这类变体——
+      // 新疆理工教务实际输出的是「1-16(周)」，数字后面的「周」被括号包住，
+      // 旧的 /\d[\d,\-]*\s*周/ 要求「周」紧跟数字，遇到左括号直接不匹配，
+      // 结果就是 sections=5、sampleCell 有内容、courses 恒空。
+      function isWeek(line){
+        if (/\d[\d,\-]*\s*周/.test(line)) return true;          // 1-16周
+        if (/\d[\d,\-]*\s*\(\s*周\s*\)/.test(line)) return true; // 1-16(周)
+        if (/\d[\d,\-]*\s*\(\s*[单双]\s*周\s*\)/.test(line)) return true; // 1-16(单周)
+        if (/第?\s*[\d,\-]+\s*周(次)?/.test(line)) return true;   // 第1-16周次
+        return false;
+      }
       // 地点行特征：金智教室一律带【】；个别只写 "xx楼xx室"
       function looksLikeLocation(line){
         return line.indexOf('【') >= 0 || /(室|楼|馆|场|校区|园区)/.test(line);
@@ -332,13 +342,23 @@ enum SchoolCatalog {
             parseBlocks(cellTxt).forEach(function(b){
               var name = b.name.replace(/^备注[:：]\s*/, '').trim();
               if (!name) return;
-              var weeks = parseWeekSpec((b.weekline.match(/([\d,\-]+)\s*周/) || [null, ''])[1] || '');
-              var pm = b.weekline.match(/\((\d+)\s*-\s*(\d+)节\)/);
+              // 周次数字提取：同时支持「1-16周」「1-16(周)」「1-16(单周)」
+              var wm = b.weekline.match(/([\d,\-]+)\s*\(?\s*[单双]?\s*周/)
+                    || b.weekline.match(/([\d,\-]+)\s*周/);
+              var weeks = parseWeekSpec(wm ? wm[1] : '');
+              // 周次行里显式写了「单/双周」时以此为准（比按起止奇偶推断可靠）
+              var explicitParity = /[（(]\s*单\s*周\s*[)）]/.test(b.weekline) ? 'single'
+                                 : /[（(]\s*双\s*周\s*[)）]/.test(b.weekline) ? 'double' : null;
+              // 节次提取。除了「(01-02节)」，新疆理工实际还写成「[01-02节]」，
+              // 甚至裸的「01-02节」——括弧种类和有无都不能当成硬条件。
+              var pm = b.weekline.match(/[([]?(\d{1,2})\s*-\s*(\d{1,2})\s*节[)\]]?/);
               var sp = pm ? +pm[1] : null, ep = pm ? +pm[2] : null;
               if (sp === null) { sp = per[0]; ep = per[1]; }
               if (!weeks.length) return;
               var parity = 'both';
-              if (weeks.every(function(w){ return w % 2 === 1; })) parity = 'single';
+              // 显式「单周/双周」优先；否则按起始/结束的奇偶推断
+              if (explicitParity) parity = explicitParity;
+              else if (weeks.every(function(w){ return w % 2 === 1; })) parity = 'single';
               else if (weeks.every(function(w){ return w % 2 === 0; })) parity = 'double';
               out.courses.push({
                 name: name,

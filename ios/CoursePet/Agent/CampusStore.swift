@@ -71,6 +71,8 @@ final class CampusStore: ObservableObject {
     private let api = CampusAPI.shared
     /// 上次整体刷新的时间（60 秒内不重复刷，避免切 tab 就打接口）
     private var lastRefresh: Date = .distantPast
+    /// 上次课表自动同步的时间
+    @Published private(set) var lastScheduleSync: Date = .distantPast
 
     private init() {
         loadFromKeychain()
@@ -171,6 +173,47 @@ final class CampusStore: ObservableObject {
         _ = Self.keychainWrite("\(sid)\n\(pwd)", account: Self.jwCredentialAccount)
 
         await refreshAll(force: true)
+        // 登录成功即自动把课表并进本地——用户不必再走「设置 → 导入学校课表」手点 WebView。
+        await syncSchedule()
+    }
+
+    // MARK: - 课表自动同步
+    //
+    // 用户诉求：既然已经登录进学校账号了，课表就该自己进来，而不是还得手动去
+    // 设置里点「导入学校课表」。这里在登录成功后、以及每次 refreshAll 里顺手拉一次。
+    //
+    // 合并策略用 SchoolCatalog.mergeCourses 的语义简化版：
+    //   · 同 名称+星期+开始时间 视为同一门课 → 覆盖（教务是最新事实源）
+    //   · 其余全部追加
+    // 不用整表替换：用户可能手动加过课/调过时间，那些不该被教务覆盖掉。
+    @discardableResult
+    func syncSchedule() async -> Int {
+        guard isLoggedIn else { return 0 }
+        guard let token = try? await ensureToken() else { return 0 }
+        guard let remote = try? await api.fetchSchedule(token: token), !remote.isEmpty else {
+            return 0
+        }
+        // CampusStore 本身是 @MainActor，这里已在主线程，不需要再包 MainActor.run
+        let dm = DataManager.shared
+        var existing = dm.courses
+        var addedCount = 0
+        for c in remote {
+            if let idx = existing.firstIndex(where: {
+                $0.name == c.name
+                    && $0.dayOfWeek == c.dayOfWeek
+                    && $0.startTime == c.startTime
+            }) {
+                existing[idx] = c          // 教务为准，覆盖旧值
+            } else {
+                existing.append(c)
+                addedCount += 1
+            }
+        }
+        if addedCount > 0 || existing.count != dm.courses.count {
+            dm.replaceCourses(existing)
+        }
+        lastScheduleSync = Date()
+        return addedCount
     }
 
     func logout() {
@@ -240,8 +283,7 @@ final class CampusStore: ObservableObject {
             grades = try? await gradeData
 
             lastRefresh = Date()
-        } catch let e as CampusError {
-            lastError = e.errorDescription
+        } catch let e as CampusError {            lastError = e.errorDescription
             if e.needsLogin {
                 // token 和保存的密码都失效了：清登录态，让 UI 回登录页
                 isLoggedIn = false

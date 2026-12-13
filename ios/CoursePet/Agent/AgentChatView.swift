@@ -43,7 +43,18 @@ struct AgentChatView: View {
             .navigationTitle("和\(dataManager.petName)聊聊")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                // 左上三条杠：对话记录侧栏（Muse 同款入口）
+                // 左上：关闭。这块原来只放了「对话记录」，全屏打开后没有任何回退路径
+                // （用户反馈「进聊天后就出不去」）。关闭按钮放最左，历史入口紧跟其后。
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .accessibilityLabel("关闭")
+                }
+                // 对话记录侧栏（Muse 同款入口）
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
                         showHistory = true
