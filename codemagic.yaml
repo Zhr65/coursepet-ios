@@ -129,8 +129,53 @@ workflows:
     #   IPA    https://github.com/Zhr65/coursepet-ios/releases/latest/download/CoursePet.ipa
     #   软件源 https://github.com/Zhr65/coursepet-ios/releases/latest/download/apps.json
     # 国内手机网络需加加速前缀（如 https://ghproxy.net/ 原链接）
+    #
+    # ★ 2026-12-13 新增：同时推送到自建 VPS（47.109.90.1:8000/dist）
+    #   原因：GitHub 在国内下载 113MB 的 IPA 极慢（实测 10+ 分钟且频繁中断），
+    #   自建服务器实测 744 KB/s，全程 2.5 分钟，手机端下载体验明显改善。
+    #   手机端软件源地址改为：http://47.109.90.1:8000/dist/apps.json
     publishing:
       scripts:
+        - name: 推送到自建服务器（国内加速分发）
+          script: |
+            set -e
+            cd build
+            test -f CoursePet-unsigned.ipa || { echo "ERROR: 未找到 IPA 产物"; exit 1; }
+            APP_VERSION=$(grep -o 'APP_VERSION=.*' app_version.env | cut -d= -f2)
+            [ -n "$APP_VERSION" ] || APP_VERSION="1.0.$(date +%Y%m%d%H%M)"
+            export APP_VERSION
+
+            if [ -z "$VPS_SSH_KEY" ]; then
+              echo "WARN: 未配置 VPS_SSH_KEY，跳过自建服务器推送（GitHub Release 仍会正常发布）"
+              exit 0
+            fi
+
+            mkdir -p ~/.ssh
+            printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/vps_key
+            chmod 600 ~/.ssh/vps_key
+
+            echo "== 推送 IPA 到 VPS =="
+            scp -i ~/.ssh/vps_key -o StrictHostKeyChecking=no -o ConnectTimeout=20 \
+              CoursePet-unsigned.ipa root@47.109.90.1:/root/coursepet-api/static/CoursePet.ipa.tmp
+            ssh -i ~/.ssh/vps_key -o StrictHostKeyChecking=no -o ConnectTimeout=20 \
+              root@47.109.90.1 "cd /root/coursepet-api && python3 - <<'PYEOF'
+            import shutil, subprocess, pathlib
+            STATIC = pathlib.Path('/root/coursepet-api/static')
+            tmp = STATIC / 'CoursePet.ipa.tmp'
+            dst = STATIC / 'CoursePet.ipa'
+            if tmp.is_file():
+                shutil.copyfile(tmp, dst)
+                tmp.unlink()
+            (STATIC / 'version.txt').write_text('${APP_VERSION}', encoding='utf-8')
+            print('version ->', '${APP_VERSION}')
+            subprocess.run(['systemctl', 'restart', 'coursepet-api'], check=False)
+            PYEOF"
+
+            echo "== 校验 =="
+            curl -s -o /dev/null -w "apps.json HTTP: %{http_code}\n" --max-time 10 \
+              http://47.109.90.1:8000/dist/apps.json
+            echo "== 自建源地址：http://47.109.90.1:8000/dist/apps.json =="
+
         - name: 发布 IPA 与软件源到 GitHub Release
           script: |
             set -e

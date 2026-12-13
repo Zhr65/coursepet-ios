@@ -77,6 +77,10 @@ struct FocusLiveActivity: Widget {
                 )
             }
         }
+        // 卡片底色清透明：iOS 16.1 起 ActivityConfiguration 就支持 activityBackground，
+        // 用来干掉系统默认的深灰底色（此前用 .containerBackground(for: .activity)，
+        // 但那个 .activity case 只存在于 16.2+ 的 SDK，deploymentTarget 16.1 编译不过）。
+        .activityBackground(Color.clear)
     }
 
     /// 锁屏横幅内容。
@@ -84,20 +88,13 @@ struct FocusLiveActivity: Widget {
     /// 灰框成因：Live Activity 卡片自带一层系统底色（默认深灰），
     /// 内容用 padding 留白后，留白区域露出那层底色，看上去就像胶囊外套了个矩形框。
     ///
-    /// 解法分两级：
-    ///   · iOS 16.2+ → containerBackground(for: .activity)，由系统接管整块背景，
-    ///     留白不再单独上色（这是官方推荐路径，17.x 上走这条）
-    ///   · iOS 16.1 → activityBackgroundTint(.clear) 清掉卡片底色
-    /// 编译目标仍是 16.1，所以必须做 availability 分支，否则编译不过。
+    /// 解法：底色由 ActivityConfiguration 的 .activityBackground(.clear) 统一清掉
+    ///     （iOS 16.1 起就支持，见 body 末尾），这里只管排版。
+    ///     早期写法 .containerBackground(for: .activity) 编译不过——那个 .activity
+    ///     case 只存在于 16.2+ 的 SDK，而本项目 deploymentTarget 是 16.1。
     @ViewBuilder
     private func bannerContent(_ context: ActivityViewContext<FocusActivityAttributes>) -> some View {
-        if #available(iOS 16.2, *) {
-            bannerBody(context)
-                .containerBackground(for: .activity) { Color.clear }
-        } else {
-            bannerBody(context)
-                .activityBackgroundTint(Color.clear)
-        }
+        bannerBody(context)
     }
 
     @ViewBuilder
