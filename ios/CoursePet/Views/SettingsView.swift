@@ -846,12 +846,15 @@ struct SettingsView: View {
         }
     }
 
-    /// 生成备份 JSON 写入 Documents/Exports/（Info.plist 已开 UIFileSharingEnabled）
+    /// 生成备份 JSON 写入 Documents/（Exports 子目录 + 根目录各一份）
     /// 结果用行内文字反馈，不走系统 alert（排除 iOS 26 alert 呈现崩溃嫌疑）
     private func exportBackup() {
         do {
-            _ = try BackupManager.exportToDocuments()
-            exportTipText = "已导出到「文件」App → 我的 iPhone → CoursePet → Exports"
+            let url = try BackupManager.exportToDocuments()
+            // 把真实落盘路径显示出来：重签名后文件 App 可能看不到子目录，
+            // 用户照着路径去文件 App 里翻，比只写"已导出"有用。
+            let name = url.lastPathComponent
+            exportTipText = "已导出：\(name)\n在「文件」App → 我的 iPhone → CoursePet 里找"
         } catch {
             restoreResultAlert = "导出失败：\(error.localizedDescription)"
         }

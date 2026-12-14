@@ -145,16 +145,31 @@ enum BackupManager {
         }
     }
 
-    /// 生成备份并写入主 App 沙盒 Documents/Exports/（带日期文件名）。
-    /// 配合 Info.plist 的 UIFileSharingEnabled：用户在 文件 App → 我的iPhone → CoursePet → Exports 直接取件。
-    /// 完全不依赖系统分享面板（UIActivityViewController 在 iOS 26 必闪退，ShareLink 在 List 行内也有崩溃案例）。
+    /// 生成备份并写入主 App 沙盒 Documents/（带日期文件名）。
+    ///
+    /// 同时写两处：
+    ///   1. Documents/Exports/  —— 原本的路径，文件 App 里层级更清晰
+    ///   2. Documents/          —— 兜底：某些重签名（企业证书 / 全能签）会剥掉或
+    ///                            改写 App Group，导致「文件」App 里只显示 Documents
+    ///                            根目录、看不到子目录。写一份到根目录能保证用户
+    ///                            至少能在「我的 iPhone → CoursePet」直接看到文件。
+    ///
+    /// 配合 Info.plist 的 UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace。
+    /// 完全不依赖系统分享面板（UIActivityViewController 在 iOS 26 必闪退）。
     static func exportToDocuments() throws -> URL {
         let data = try makeBackupData()
-        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Exports", isDirectory: true)
-        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        let url = base.appendingPathComponent(suggestedFileName)
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+
+        // 主路径：Documents/Exports/
+        let exportsDir = docs.appendingPathComponent("Exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportsDir, withIntermediateDirectories: true)
+        let url = exportsDir.appendingPathComponent(suggestedFileName)
         try data.write(to: url, options: .atomic)
+
+        // 兜底：Documents/ 根目录（同名，重签名后目录不可见时的唯一出口）
+        let rootURL = docs.appendingPathComponent(suggestedFileName)
+        try? data.write(to: rootURL, options: .atomic)
+
         return url
     }
 
