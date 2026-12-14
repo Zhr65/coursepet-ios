@@ -111,6 +111,17 @@ actor CampusAPI {
                 let opened = try CampusJWE.open(jwe, path: path,
                                                 requestID: sealed.requestID,
                                                 responseKey: sealed.responseKey)
+                // 统一解包：服务端把业务响包成 {ok:true, data:{真正数据}}。
+                // CampusJWE.open 返回的是 env["data"]，也就是那一层 {ok,data}；
+                // 如果这里不剥掉 data，业务函数（电费/成绩/考试/课表）拿到的
+                // 顶层只有 ok/data 两个键，字段全在 data 里 → 界面全是 0。
+                // 登录接口特殊：它的 data 里是 {accessToken,...}，剥掉后
+                // findAccessToken 依然能在顶层找到，兼容。
+                if let envelope = opened as? [String: Any],
+                   let ok = envelope["ok"] as? Bool, ok,
+                   let inner = envelope["data"] {
+                    return inner
+                }
                 return opened
             } catch {
                 await logCampus(.error, "xllite", "POST \(path)", "JWE解密失败: \(error.localizedDescription)")

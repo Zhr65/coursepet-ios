@@ -92,8 +92,16 @@ struct FocusLiveActivity: Widget {
     ///     编译器直接报 "type 'ContainerBackgroundPlacement' has no member 'activity'"。
     @ViewBuilder
     private func bannerContent(_ context: ActivityViewContext<FocusActivityAttributes>) -> some View {
-        bannerBody(context)
-            .activityBackgroundTint(Color.clear)
+        // 消除系统默认灰框，只留内容自己的胶囊形状。
+        // iOS 17+ 用 containerBackground 接管整块背景（activityBackgroundTint 在这一层不生效）；
+        // iOS 16.1-16.3 退回 activityBackgroundTint(.clear)。
+        if #available(iOS 17.0, *) {
+            bannerBody(context)
+                .containerBackground(for: .widget) { Color.clear }
+        } else {
+            bannerBody(context)
+                .activityBackgroundTint(Color.clear)
+        }
     }
 
     @ViewBuilder
@@ -104,6 +112,8 @@ struct FocusLiveActivity: Widget {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+        // 自己画一层半透明胶囊：系统灰框被清掉后，只剩这一圈圆角胶囊。
+        .background(Capsule().fill(Color.black.opacity(0.32)))
     }
 
     /// 正计时文本：系统驱动，暂停时用 pauseTime 停住
