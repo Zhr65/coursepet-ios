@@ -161,29 +161,89 @@ actor CampusAPI {
     ///             "expiresAt": 1828765164}}
     /// accessToken 在 data 里，不在顶层。早期版本只在顶层找，于是明明登录成功
     /// 却报「响应缺少 accessToken」（549 字节的响应体正好是这个 JSON 的长度）。
+    /// 从任意响应形态里递归挖出 accessToken。
+    ///
+    /// 为什么需要这么暴力：实测 Python 能拿到 token、iOS 拿不到，差异往往在于
+    /// 服务器把业务响应又套了一层，甚至把它当成 JSON 字符串塞进来（双重编码）。
+    /// Swift 的 `as? [String: Any]` 不会二次解析字符串，于是 token 明明在响应里
+    /// 却怎么都取不到。这里对字符串尝试 JSON 反序列化，再递归往下找。
+    private func findAccessToken(_ value: Any?, depth: Int = 0) -> (token: String?, trace: String) {
+        if depth > 6 { return (nil, "depth") }
+        if let dict = value as? [String: Any] {
+            // 先看本级
+            if let t = dict["accessToken"] as? String, !t.isEmpty {
+                return (t, "dict.accessToken")
+            }
+            if let t = dict["access_token"] as? String, !t.isEmpty {
+                return (t, "dict.access_token")
+            }
+            // 再看 data 子层（字典 or 字符串都试）
+            for key in ["data", "result", "response"] {
+                if let child = dict[key] {
+                    let r = findAccessToken(child, depth: depth + 1)
+                    if let t = r.token { return (t, "\(key).\(r.trace)") }
+                }
+            }
+            return (nil, "keys=[\(dict.keys.sorted().joined(separator: ","))]")
+        }
+        // 字符串：尝试当 JSON 再解一次（双重编码场景）
+        if let s = value as? String, let data = s.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) {
+            let r = findAccessToken(obj, depth: depth + 1)
+            if let t = r.token { return (t, "jsonString.\(r.trace)") }
+        }
+        return (nil, "type=\(type(of: value))")
+    }
+
     func login(username: String, password: String) async throws -> CampusSession {
         await logCampus(.info, "xllite", "登录", "发起认证请求")
         let raw = try await callXllite(path: "/api/v2/auth/login",
                                        payload: ["username": username,
                                                  "password": password])
-        guard let top = raw as? [String: Any] else {
-            await logCampus(.error, "xllite", "登录", "响应不是对象")
-            throw CampusError.decode("登录响应不是对象")
+        let found = findAccessToken(raw)
+        guard let token = found.token else {
+            // 把诊断信息直接放进 UI 错误文案，用户点一下就能看到，
+            // 不用再去翻诊断日志面板（那个面板藏得深，之前一直拿不到有效反馈）。
+            let detail = "登录响应缺少 accessToken（\(found.trace)）"
+            await logCampus(.error, "xllite", "登录", detail)
+            throw CampusError.decode(detail)
         }
-        // 兼容两种形态：token 在 data 里（现行），或直接在顶层（旧版/未来改版）
-        let payloadDict = (top["data"] as? [String: Any]) ?? top
-        guard let token = payloadDict["accessToken"] as? String, !token.isEmpty else {
-            let keys = top.keys.sorted().joined(separator: ",")
-            let dataKeys = (top["data"] as? [String: Any])?.keys.sorted().joined(separator: ",") ?? "-"
-            await logCampus(.error, "xllite", "登录",
-                            "响应缺少 accessToken keys=[\(keys)] data.keys=[\(dataKeys)]")
-            throw CampusError.decode("登录响应缺少 accessToken")
-        }
-        await logCampus(.info, "xllite", "登录", "认证成功")
+        await logCampus(.info, "xllite", "登录", "认证成功 \(found.trace)")
         var s = CampusSession()
         s.accessToken = token
-        s.expiresAt = (payloadDict["expiresAt"] as? Int) ?? 0
-        s.username = (payloadDict["username"] as? String) ?? username
+        // expiresAt/username 也用同样的递归挖法兜底
+        func stringField(_ key: String) -> String? {
+            func dig(_ v: Any?, _ d: Int) -> String? {
+                if d > 6 { return nil }
+                if let dict = v as? [String: Any] {
+                    if let x = dict[key] as? String { return x }
+                    for k in ["data", "result", "response"] {
+                        if let x = dig(dict[k], d + 1) { return x }
+                    }
+                }
+                if let str = v as? String, let dat = str.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: dat) {
+                    return dig(obj, d + 1)
+                }
+                return nil
+            }
+            return dig(raw, 0)
+        }
+        func intField(_ key: String) -> Int {
+            func dig(_ v: Any?, _ d: Int) -> Int? {
+                if d > 6 { return nil }
+                if let dict = v as? [String: Any] {
+                    if let x = dict[key] as? Int { return x }
+                    for k in ["data", "result", "response"] {
+                        if let x = dig(dict[k], d + 1) { return x }
+                    }
+                }
+                return nil
+            }
+            return dig(raw, 0) ?? 0
+        }
+        s.expiresAt = intField("expiresAt")
+        s.username = stringField("username") ?? username
         s.studentId = s.username
         return s
     }
