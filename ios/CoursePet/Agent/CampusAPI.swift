@@ -153,21 +153,37 @@ actor CampusAPI {
 
     /// 登录。成功后返回 CampusSession（含 accessToken / expiresAt）。
     /// 注意 payload 只放 username + password —— 多放字段服务端直接 400。
+    ///
+    /// 响应结构（2026-12-14 实测确认）：
+    ///   {"ok": true,
+    ///    "data": {"accessToken": "xl2_...", "tokenType": "Bearer",
+    ///             "username": "202401130045", "source": "password",
+    ///             "expiresAt": 1828765164}}
+    /// accessToken 在 data 里，不在顶层。早期版本只在顶层找，于是明明登录成功
+    /// 却报「响应缺少 accessToken」（549 字节的响应体正好是这个 JSON 的长度）。
     func login(username: String, password: String) async throws -> CampusSession {
         await logCampus(.info, "xllite", "登录", "发起认证请求")
         let raw = try await callXllite(path: "/api/v2/auth/login",
                                        payload: ["username": username,
                                                  "password": password])
-        guard let d = raw as? [String: Any],
-              let token = d["accessToken"] as? String, !token.isEmpty else {
-            await logCampus(.error, "xllite", "登录", "响应缺少 accessToken")
+        guard let top = raw as? [String: Any] else {
+            await logCampus(.error, "xllite", "登录", "响应不是对象")
+            throw CampusError.decode("登录响应不是对象")
+        }
+        // 兼容两种形态：token 在 data 里（现行），或直接在顶层（旧版/未来改版）
+        let payloadDict = (top["data"] as? [String: Any]) ?? top
+        guard let token = payloadDict["accessToken"] as? String, !token.isEmpty else {
+            let keys = top.keys.sorted().joined(separator: ",")
+            let dataKeys = (top["data"] as? [String: Any])?.keys.sorted().joined(separator: ",") ?? "-"
+            await logCampus(.error, "xllite", "登录",
+                            "响应缺少 accessToken keys=[\(keys)] data.keys=[\(dataKeys)]")
             throw CampusError.decode("登录响应缺少 accessToken")
         }
         await logCampus(.info, "xllite", "登录", "认证成功")
         var s = CampusSession()
         s.accessToken = token
-        s.expiresAt = (d["expiresAt"] as? Int) ?? 0
-        s.username = (d["username"] as? String) ?? username
+        s.expiresAt = (payloadDict["expiresAt"] as? Int) ?? 0
+        s.username = (payloadDict["username"] as? String) ?? username
         s.studentId = s.username
         return s
     }
