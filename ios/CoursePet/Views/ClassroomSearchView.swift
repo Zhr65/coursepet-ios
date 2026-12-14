@@ -189,11 +189,19 @@ struct ClassroomSearchView: View {
             Text("没有拿到空教室数据")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
-            Text("空教室需要教务登录态。请在「学校」页重新绑定校园账号。")
-                .font(.caption2)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 40)
+            if !store.lastClassroomError.isEmpty {
+                Text(store.lastClassroomError)
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 30)
+            } else {
+                Text("空教室需要教务登录态。请在「学校」页重新绑定校园账号。")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 40)
+            }
             Spacer()
         }
     }

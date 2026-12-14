@@ -189,6 +189,10 @@ struct GlassSurface: View {
                     .overlay(Color.black.opacity(blackTint))
                     .overlay(Color.white.opacity(whiteTint))
                     .overlay(accentOverlay)
+                    // 关键：overlay(Color) / RadialGradient 是按视图的**矩形边界**铺的，
+                    // 不裁剪就会在圆角形状的四角露出浅灰/深色矩形角（用户反馈的"灰边"）。
+                    // 裁到 shape 上，角上就只剩圆角本身。
+                    .clipShape(shape)
             } else {
                 shape
                     .fill(material)
@@ -196,6 +200,7 @@ struct GlassSurface: View {
                     .overlay(Color.black.opacity(blackTint))
                     .overlay(Color.white.opacity(whiteTint))
                     .overlay(accentOverlay)
+                    .clipShape(shape)
             }
 
             // 2) 细描边：1pt 白色实线（贴合圆角，无辉光层）
@@ -294,6 +299,8 @@ private struct GlassDropShadow: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if enabled {
+            // 用圆角形状本身的阴影，不要给整个 View 矩形边界投影——
+            // 后者会在圆角四角露出方形阴影，看起来像卡片外有一圈灰框（用户反馈的"灰框"。
             content.shadow(color: Color(red: 0.07, green: 0.07, blue: 0.10).opacity(opacity),
                            radius: 8, x: 0, y: 4)
         } else {

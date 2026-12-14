@@ -21,6 +21,7 @@ struct SchoolView: View {
     @State private var showPayCode = false
     @State private var showExams = false
     @State private var showShower = false
+    @State private var showTextbooks = false
     @State private var rechargeTarget: RechargeTarget = .electricity
     @State private var appeared = false
     @State private var ringRotation: Double = 0
@@ -70,6 +71,7 @@ struct SchoolView: View {
             }
             .sheet(isPresented: $showExams) { CampusExamListSheet() }
             .sheet(isPresented: $showShower) { ShowerPanelView() }
+            .sheet(isPresented: $showTextbooks) { TextbookStockView() }
         }
         .task {
             if store.isLoggedIn { await store.refreshAll() }
@@ -537,7 +539,7 @@ struct SchoolView: View {
                 }
                 gridEntry(icon: "book.fill", tint: .green, title: "教材库存",
                           detail: textbookDetail, index: 12) {
-                    haptic(); store.loadTextbooksAndStock()
+                    haptic(); showTextbooks = true
                 }
             }
         }

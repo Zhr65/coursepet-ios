@@ -62,6 +62,8 @@ final class CampusStore: ObservableObject {
     @Published private(set) var refreshing = false
     /// 最近一次错误（UI 顶部给个可重试的提示条）
     @Published private(set) var lastError: String?
+    /// 空教室查询失败原因（空串 = 正常）
+    @Published private(set) var lastClassroomError: String = ""
 
     /// 空教室查询的目标日期（默认今天）。切换日期时按需重查。
     @Published var classroomDate: Date = Date()
@@ -190,11 +192,18 @@ final class CampusStore: ObservableObject {
     func syncSchedule() async -> Int {
         guard isLoggedIn else { return 0 }
         guard let token = try? await ensureToken() else { return 0 }
-        guard let remote = try? await api.fetchSchedule(token: token), !remote.isEmpty else {
+        guard let result = try? await api.fetchScheduleWithCalendar(token: token) else {
             return 0
         }
-        // CampusStore 本身是 @MainActor，这里已在主线程，不需要再包 MainActor.run
+        let remote = result.courses
         let dm = DataManager.shared
+        // 写入教务给的开学日期（calendar.classesStartOn / firstMonday）。
+        // 不写的话课表永远显示"第 1 周"。
+        if !result.semesterStart.isEmpty, dm.semesterStartDate != result.semesterStart {
+            dm.setSemesterStartDate(result.semesterStart)
+        }
+        guard !remote.isEmpty else { return 0 }
+        // CampusStore 本身是 @MainActor，这里已在主线程，不需要再包 MainActor.run
         var existing = dm.courses
         var addedCount = 0
         var changed = false
@@ -365,18 +374,38 @@ final class CampusStore: ObservableObject {
         }
     }
 
-    /// 查某天空教室
-    func loadClassrooms(week: Int, weekday: Int) async {
+    /// 查某天空教室。返回失败原因（空串 = 成功或本来就没课）。
+    @discardableResult
+    func loadClassrooms(week: Int, weekday: Int) async -> String {
         // 空教室靠教务 Cookie，与校园 token 无关
-        if let cred = savedJWCredential() {
-            try? await api.loginJiaoWu(username: cred.sid, password: cred.pwd)
+        guard let cred = savedJWCredential() else {
+            lastClassroomError = "没有教务凭据，请重新绑定校园账号"
+            return lastClassroomError
         }
-        if let list = try? await api.fetchClassrooms(week: week, weekday: weekday) {
-            classrooms = list
-        } else if classrooms.isEmpty, let cred = savedJWCredential() {
+        lastClassroomError = ""
+        // 第一次：登录教务 → 查
+        do {
+            try await api.loginJiaoWu(username: cred.sid, password: cred.pwd)
+        } catch {
+            lastClassroomError = "教务登录失败：\(error.localizedDescription)"
+            return lastClassroomError
+        }
+        do {
+            classrooms = try await api.fetchClassrooms(week: week, weekday: weekday)
+            if classrooms.isEmpty {
+                lastClassroomError = "教务返回了空教室表（可能本周无课或节次未匹配）"
+            }
+            return lastClassroomError
+        } catch {
             // 会话失效：重登一次再试
-            try? await api.loginJiaoWu(username: cred.sid, password: cred.pwd)
-            classrooms = (try? await api.fetchClassrooms(week: week, weekday: weekday)) ?? []
+            do {
+                try await api.loginJiaoWu(username: cred.sid, password: cred.pwd)
+                classrooms = try await api.fetchClassrooms(week: week, weekday: weekday)
+                return ""
+            } catch {
+                lastClassroomError = "查询空教室失败：\(error.localizedDescription)"
+                return lastClassroomError
+            }
         }
     }
 

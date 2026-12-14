@@ -193,16 +193,43 @@ struct CampusGrades: Codable, Sendable {
         }
     }
 
+    /// 单门课程成绩（逐门明细：科目 / 分数 / 学分 / 绩点 / 学期 / 性质）
+    struct CourseGrade: Codable, Sendable, Identifiable {
+        var term: String = ""
+        var courseName: String = ""
+        var score: String = ""
+        var credit: String = ""
+        var gradePoint: String = ""
+        var examNature: String = ""
+        var id: String { term + courseName + score }
+
+        private enum CodingKeys: String, CodingKey {
+            case term, courseName, score, credit, gradePoint, examNature
+        }
+        init() {}
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            term = (try? c.decodeIfPresent(String.self, forKey: .term)) ?? ""
+            courseName = (try? c.decodeIfPresent(String.self, forKey: .courseName)) ?? ""
+            score = (try? c.decodeIfPresent(String.self, forKey: .score)) ?? ""
+            credit = (try? c.decodeIfPresent(String.self, forKey: .credit)) ?? ""
+            gradePoint = (try? c.decodeIfPresent(String.self, forKey: .gradePoint)) ?? ""
+            examNature = (try? c.decodeIfPresent(String.self, forKey: .examNature)) ?? ""
+        }
+    }
+
     var courseCount: Int = 0
     var totalCredits: Double = 0
     var weightedGradePoint: Double = 0
     var failedCourseCount: Int = 0
     var terms: [TermSummary] = []
     var failedCourses: [FailedCourse] = []
+    /// 逐门课程成绩（正常考试 + 补考）
+    var courseGrades: [CourseGrade] = []
 
     private enum CodingKeys: String, CodingKey {
         case courseCount, totalCredits, weightedGradePoint
-        case failedCourseCount, terms, failedCourses
+        case failedCourseCount, terms, failedCourses, courseGrades
     }
 
     init() {}
@@ -215,6 +242,7 @@ struct CampusGrades: Codable, Sendable {
         failedCourseCount = (try? c.decodeIfPresent(Int.self, forKey: .failedCourseCount)) ?? 0
         terms = (try? c.decodeIfPresent([TermSummary].self, forKey: .terms)) ?? []
         failedCourses = (try? c.decodeIfPresent([FailedCourse].self, forKey: .failedCourses)) ?? []
+        courseGrades = (try? c.decodeIfPresent([CourseGrade].self, forKey: .courseGrades)) ?? []
     }
 }
 

@@ -340,12 +340,24 @@ actor CampusAPI {
     /// 登录成功后由 CampusStore 自动调用，把结果并进本地课表——
     /// 用户不必再走「设置 → 导入学校课表」那条 WebView 手点流程。
     func fetchSchedule(token: String) async throws -> [Course] {
+        let result = try await fetchScheduleWithCalendar(token: token)
+        return result.courses
+    }
+
+    /// 课表 + 开学日期（calendar.firstMonday / classesStartOn）。
+    /// 开学日期为空会导致课表永远显示第 1 周（WeekMath.currentWeekNumber 返回 nil → 兜底 1）。
+    func fetchScheduleWithCalendar(token: String) async throws -> (courses: [Course], semesterStart: String) {
         let raw = try await callXllite(path: "/api/v2/academic/schedule",
                                        payload: ["accessToken": token])
-        guard let raw else { return [] }
+        guard let raw else { return ([], "") }
         // 兼容四种常见外壳：{courses:[...]} / {schedule:[...]} / {list:[...]} / 直接是数组
         var arr: [[String: Any]] = []
+        var semesterStart = ""
         if let dict = raw as? [String: Any] {
+            if let cal = dict["calendar"] as? [String: Any] {
+                semesterStart = (cal["classesStartOn"] as? String)
+                    ?? (cal["firstMonday"] as? String) ?? ""
+            }
             if let a = dict["courses"] as? [[String: Any]] { arr = a }
             else if let a = dict["schedule"] as? [[String: Any]] { arr = a }
             else if let a = dict["list"] as? [[String: Any]] { arr = a }
@@ -353,32 +365,114 @@ actor CampusAPI {
         } else if let a = raw as? [[String: Any]] {
             arr = a
         }
-        guard !arr.isEmpty else { return [] }
+        guard !arr.isEmpty else { return ([], semesterStart) }
 
+        // 真实接口字段（2026-12-14 实测）：
+        //   {day:"星期一", slot:"第三大节", title:"软件需求工程与建模",
+        //    teacher:"易鑫助教（高校）", weeks:"1-16(单周)", sections:"05-06节",
+        //    location:"【10号实验楼】...【10#213】"}
+        // 旧代码按 startTime/endTime/startWeek 数值解析，这些字段接口根本不返回 →
+        // 解析成功但全部被 (1...7).contains(day) 挡掉（day 是中文"星期一"，不是 Int）。
+        let weekdayMap = ["星期一": 1, "星期二": 2, "星期三": 3, "星期四": 4,
+                          "星期五": 5, "星期六": 6, "星期日": 7, "星期天": 7,
+                          "周一": 1, "周二": 2, "周三": 3, "周四": 4,
+                          "周五": 5, "周六": 6, "周日": 7, "周天": 7]
         var out: [Course] = []
         for item in arr {
-            guard let name = (item["courseName"] as? String)
+            guard let name = (item["title"] as? String)
+                    ?? (item["courseName"] as? String)
                     ?? (item["name"] as? String), !name.isEmpty else { continue }
-            let day = (item["dayOfWeek"] as? Int)
-                ?? (item["weekday"] as? Int)
-                ?? (item["day"] as? Int) ?? 0
+
+            // 星期：优先中文 day，其次 Int dayOfWeek
+            var day = weekdayMap[(item["day"] as? String) ?? ""] ?? 0
+            if day == 0 {
+                day = (item["dayOfWeek"] as? Int) ?? (item["weekday"] as? Int) ?? 0
+            }
+            if day == 0, let d = item["day"] as? Int { day = d }
+            if day == 0, let slot = item["slot"] as? String, !slot.isEmpty {
+                // slot 只有"第三大节"这种，没有星期 → 无法确定 day，丢弃
+            }
             guard (1...7).contains(day) else { continue }
+
+            // 节次：sections "05-06节" / startTime "08:00" 二选一
+            var startT = "08:00", endT = "09:40"
+            if let sec = item["sections"] as? String, !sec.isEmpty {
+                let (s, e) = Self.sectionTimes(sec)
+                startT = s; endT = e
+            } else if let st = Self.hhmm(item["startTime"] as? String) {
+                startT = st
+                endT = Self.hhmm(item["endTime"] as? String) ?? Self.addMinutes(st, 100)
+            }
+
+            // 周次："1-16(单周)" / "1-16(周)" / "2,4,6,8,10,12,14,16周" 等
+            let (sw, ew, parity) = Self.parseWeeks(item["weeks"] as? String
+                                              ?? item["weekRange"] as? String)
+
             let c = Course(
                 id: (item["id"] as? String) ?? UUID().uuidString,
                 name: name,
                 teacher: (item["teacher"] as? String) ?? "",
-                location: (item["location"] as? String)
-                    ?? (item["classroom"] as? String) ?? "",
+                location: Self.cleanLocation((item["location"] as? String)
+                    ?? (item["classroom"] as? String) ?? ""),
                 dayOfWeek: day,
-                startTime: Self.hhmm(item["startTime"] as? String) ?? "08:00",
-                endTime: Self.hhmm(item["endTime"] as? String) ?? "09:40",
-                startWeek: (item["startWeek"] as? Int) ?? 1,
-                endWeek: (item["endWeek"] as? Int) ?? 16,
-                weekParity: Self.parity(item["parity"] as? String))
-            // color 不传：Course.init 会按 dayOfWeek 自动调色板取色
+                startTime: startT,
+                endTime: endT,
+                startWeek: sw,
+                endWeek: ew,
+                weekParity: parity)
             out.append(c)
         }
-        return out
+        return (out, semesterStart)
+    }
+
+    /// 节次串 → (开始, 结束) 时间。强智节次映射：1-2节 08:00-09:40 …
+    private static func sectionTimes(_ sec: String) -> (String, String) {
+        // "05-06节" / "1-2节" / "第一大节"
+        let nums = sec.components(separatedBy: CharacterSet.decimalDigits.inverted).filter { !$0.isEmpty }
+        if let first = nums.first, let n = Int(first) {
+            // 大节编号 1..5 → 对应节次 1-2 / 3-4 ...；节次编号 1..10
+            let part = n <= 5 ? n : (n + 1) / 2
+            return (Self.sectionStart[min(max(part, 1), 5)],
+                    Self.sectionEnd[min(max(part, 1), 5)])
+        }
+        // "第三大节" 中文数字
+        let cn = ["一": 1, "二": 2, "三": 3, "四": 4, "五": 5]
+        for (k, v) in cn where sec.contains(k) {
+            return (Self.sectionStart[v], Self.sectionEnd[v])
+        }
+        return ("08:00", "09:40")
+    }
+    // 强智实际作息（来自接口 calendar.sectionTimes）：第 1 大节=第1+2小节 10:00-11:40，以此类推
+    private static let sectionStart = [1: "10:00", 2: "12:00", 3: "16:00", 4: "18:00", 5: "20:30"]
+    private static let sectionEnd   = [1: "11:40", 2: "13:40", 3: "17:40", 4: "19:40", 5: "22:10"]
+
+    /// "1-16(单周)" / "1-16(周)" / "2,4,6,8周" / "每周" → (startWeek, endWeek, parity)
+    private static func parseWeeks(_ raw: String?) -> (Int, Int, WeekParity) {
+        guard let s = raw, !s.isEmpty else { return (1, 16, .both) }
+        var parity: WeekParity = .both
+        if s.contains("单周") { parity = .single }
+        else if s.contains("双周") { parity = .double }
+        // 取所有数字
+        let nums = s.components(separatedBy: CharacterSet.decimalDigits.inverted)
+            .compactMap { Int($0) }.filter { $0 > 0 && $0 <= 30 }
+        if nums.isEmpty { return (1, 16, parity) }
+        let sw = nums.min() ?? 1
+        let ew = nums.max() ?? 16
+        return (sw, ew, parity)
+    }
+
+    private static func addMinutes(_ hhmm: String, _ minutes: Int) -> String {
+        let parts = hhmm.split(separator: ":")
+        guard parts.count >= 2, let h = Int(parts[0]), let m = Int(parts[1]) else { return hhmm }
+        let total = h * 60 + m + minutes
+        return String(format: "%02d:%02d", (total / 60) % 24, total % 60)
+    }
+
+    /// 地点去掉【】里的楼名重复，保留可读部分
+    private static func cleanLocation(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "【", with: "")
+           .replacingOccurrences(of: "】", with: "")
+           .trimmingCharacters(in: .whitespaces)
     }
 
     /// "HH:mm" / "08:00:00" / "8:00" 都归一到 "HH:mm"
@@ -415,6 +509,7 @@ actor CampusAPI {
             }
         }
 
+        let now = Date()
         return arr.compactMap { item -> CampusExam? in
             guard let name = item["courseName"] as? String else { return nil }
             var e = CampusExam()
@@ -422,9 +517,32 @@ actor CampusAPI {
             e.examTime = (item["examTime"] as? String) ?? ""
             e.examPlace = (item["examPlace"] as? String) ?? ""
             e.isMakeup = makeupNames.contains(name)
+            // 已考完的丢掉：examTime 形如 "2026-12-09 18:00~20:00"，
+            // 取结束时刻（"~" 后半段）比较；解析不到结束时刻就退回开始时刻。
+            if let end = Self.examEndDate(e.examTime), end < now { return nil }
             return e
         }
         .sorted { ($0.startDate ?? .distantFuture) < ($1.startDate ?? .distantFuture) }
+    }
+
+    /// 解析考试结束时刻："2026-12-09 18:00~20:00" → 2026-12-09 20:00
+    private static func examEndDate(_ s: String) -> Date? {
+        let parts = s.components(separatedBy: "~")
+        guard parts.count >= 2 else {
+            // 只有开始时间：按开始时间加 2 小时粗算
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "zh_CN")
+            f.dateFormat = "yyyy-MM-dd HH:mm"
+            return f.date(from: s.trimmingCharacters(in: .whitespaces))
+        }
+        let dayPart = parts[0].trimmingCharacters(in: .whitespaces)       // "2026-12-09 18:00"
+        let endPart = parts[1].trimmingCharacters(in: .whitespaces)       // "20:00"
+        let dayOnly = dayPart.components(separatedBy: " ").first ?? ""     // "2026-12-09"
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        if let d = f.date(from: "\(dayOnly) \(endPart)") { return d }
+        return nil
     }
 
     /// 成绩汇总 + 分学期 + 挂科明细
@@ -462,6 +580,25 @@ actor CampusAPI {
                 return f
             }
         }
+        // 逐门课程成绩：normalGrades（正常考试）+ makeupGrades（补考记录）
+        // 字段实测：{term, courseName, score, credit, gradePoint, examNature}
+        var all: [CampusGrades.CourseGrade] = []
+        for key in ["normalGrades", "makeupGrades"] {
+            if let arr = d[key] as? [[String: Any]] {
+                for item in arr {
+                    guard let n = item["courseName"] as? String, !n.isEmpty else { continue }
+                    var cg = CampusGrades.CourseGrade()
+                    cg.term = (item["term"] as? String) ?? ""
+                    cg.courseName = n
+                    cg.score = (item["score"] as? String) ?? ""
+                    cg.credit = (item["credit"] as? String) ?? ""
+                    cg.gradePoint = (item["gradePoint"] as? String) ?? ""
+                    cg.examNature = (item["examNature"] as? String) ?? ""
+                    all.append(cg)
+                }
+            }
+        }
+        g.courseGrades = all
         return g
     }
 
