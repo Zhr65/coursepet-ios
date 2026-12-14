@@ -720,6 +720,12 @@ struct SettingsView: View {
                         }
                     }
                     .glassRowCard()
+
+                    // 构建信息：排查"装没装对包"时唯一可靠的依据。
+                    // 版本号由 codemagic.yaml 的「注入构建号」步骤写进 Info.plist
+                    // （CFBundleShortVersionString = 1.0.yyyyMMddHHmm，
+                    //   CFBundleVersion = yyyyMMdd-HHmm），这里只负责显示。
+                    buildInfoRow()
                 } // VStack（设置内容）
             }
             .scrollDismissesKeyboard(.interactively)
@@ -1014,6 +1020,44 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - 构建信息（版本号 / 构建号）
+    /// 显示 Info.plist 里的版本号与构建号，用来确认手机上装的是哪一次构建。
+    /// 排查"改了代码但没生效"时，这是第一眼要看的东西：
+    ///   版本号 1.0.yyyyMMddHHmm —— codemagic.yaml 注入，一眼看出构建时间
+    ///   构建号 yyyyMMdd-HHmm    —— 同上，便于和 Codemagic 日志对上
+    ///   包标识 —— 确认没装成别的 bundle id（多 target / 覆盖安装出错时会踩）
+    private func buildInfoRow() -> some View {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let shortVer = info["CFBundleShortVersionString"] as? String ?? "未知"
+        let buildVer = info["CFBundleVersion"] as? String ?? "未知"
+        let bundleId = info["CFBundleIdentifier"] as? String ?? "未知"
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "hammer.fill")
+                    .foregroundColor(.secondary)
+                Text("构建信息")
+                    .font(.subheadline.weight(.medium))
+                Spacer()
+            }
+            Text("版本 \(shortVer)")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .textSelection(.enabled)
+            Text("构建 \(buildVer)")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .textSelection(.enabled)
+            Text(bundleId)
+                .font(.caption2)
+                .foregroundColor(.secondary.opacity(0.7))
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .glassRowCard()
     }
 
     // MARK: - 清空全部数据
