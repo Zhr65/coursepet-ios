@@ -21,6 +21,7 @@ struct LoginView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var isRegister = false                    // false=登录 / true=注册
+    @State private var showServerConfig = false              // 登录页内直接改服务器地址（不用跳设置页）
 
     /// 登录成功后通知外层（ContentView）切换到主页
     var onLoggedIn: () -> Void
@@ -105,20 +106,24 @@ struct LoginView: View {
                 }
                 .padding(.bottom, 8)
 
-                // 服务器地址状态：不再显示完整 URL，避免泄露开发者服务器地址
-                // 点进去可改（跳设置页）
+                // 服务器地址状态：登录页直接弹出配置面板。
+                // 之前点这里发 .coursepetOpenSettings 通知跳设置页，但设置页在登录墙后面，
+                // 没登录时根本打不开 → 表现就是"点了没反应"。改成登录页内自带配置入口。
                 Button {
-                    NotificationCenter.default.post(name: .coursepetOpenSettings, object: nil)
+                    showServerConfig = true
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: server.baseURL.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                             .font(.caption2)
-                        Text(server.baseURL.isEmpty ? "未配置服务器地址，点此设置" : "已配置服务器")
+                        Text(server.baseURL.isEmpty ? "未配置服务器地址，点此设置" : "已配置服务器 · 点此修改")
                             .font(.caption2)
                     }
                     .foregroundStyle(server.baseURL.isEmpty ? .orange : .secondary)
                 }
                 .padding(.bottom, 20)
+                .sheet(isPresented: $showServerConfig) {
+                    ServerConfigSheet(onSaved: { server.baseURL = AgentConfigStore.loadServerConfig().baseURL })
+                }
             }
             .padding(.horizontal, 28)
 
@@ -168,5 +173,65 @@ private final class ServerConfigState: ObservableObject {
     init() {
         let cfg = AgentConfigStore.loadServerConfig()
         baseURL = cfg.baseURL
+    }
+}
+
+// MARK: - 登录页内的服务器配置面板
+/// 新装 App 的 Keychain 里没有服务器地址，登录必然报 unsupported URL。
+/// 设置页在登录墙后面进不去，所以必须在登录页就能填地址。
+private struct ServerConfigSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var urlText: String = AgentConfigStore.loadServerConfig().baseURL
+    @State private var userText: String = AgentConfigStore.loadServerConfig().username
+    @State private var passText: String = AgentConfigStore.loadServerConfig().password
+    @State private var tip: String = ""
+    var onSaved: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("服务器地址（https://...）", text: $urlText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    TextField("用户名", text: $userText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("密码", text: $passText)
+                } header: {
+                    Text("CoursePet 服务器")
+                } footer: {
+                    Text("填 CoursePet 后端的地址。地址必须带 https:// 或 http://，否则登录会报 unsupported URL。")
+                }
+
+                if !tip.isEmpty {
+                    Section {
+                        Text(tip).font(.caption).foregroundStyle(.orange)
+                    }
+                }
+
+                Section {
+                    Button("保存") {
+                        let trimmed = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty,
+                              trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") else {
+                            tip = "地址必须以 http:// 或 https:// 开头"
+                            return
+                        }
+                        AgentConfigStore.saveServerConfig(url: trimmed, user: userText, pass: passText)
+                        onSaved()
+                        dismiss()
+                    }
+                }
+            }
+            .navigationTitle("服务器设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
     }
 }
