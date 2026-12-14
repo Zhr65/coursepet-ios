@@ -81,6 +81,11 @@ struct CampusLoginView: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
+            // 版本水印：登录问题排查时用来确认"跑的是哪份代码"。
+            // 如果这里显示的不是 2026xxxx，说明装的是旧包，后面所有修复都不生效。
+            Text("构建 \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")")
+                .font(.caption2)
+                .foregroundColor(.orange)
         }
         .padding(.top, 10)
     }
