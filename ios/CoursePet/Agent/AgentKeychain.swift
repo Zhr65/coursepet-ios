@@ -40,8 +40,14 @@ enum AgentConfigStore {
            let config = try? JSONDecoder().decode(ServerConfig.self, from: Data(json.utf8)) {
             return config
         }
+        // 内置默认服务器：新装/重装 App 时 Keychain 和 UserDefaults 都是空的，
+        // 若不给默认值，登录会报 unsupported URL，而设置页又在登录墙后面进不去
+        // （这就是"新装后登录不了且点配置没反应"的根因）。
+        // 这里给一个内置地址，用户直接在登录页填账号密码即可；
+        // 真要连自己的服务器，在登录页的"服务器设置"面板里改。
+        let defaultBaseURL = "http://47.109.90.1:8000"
         let fallback = ServerConfig(
-            baseURL: defaults.string(forKey: serverURLKey) ?? "",
+            baseURL: defaults.string(forKey: serverURLKey) ?? defaultBaseURL,
             username: defaults.string(forKey: serverUserKey) ?? "",
             password: defaults.string(forKey: serverPassKey) ?? ""
         )
