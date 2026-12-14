@@ -132,6 +132,14 @@ actor CampusAPI {
             }
             throw CampusError.business(code: code, message: msg)
         }
+        // 走到这里说明响应既没有 jwe，也不是 {ok:false, error:{}}。
+        // 这属于协议之外的形态（服务端改版 / 网关拦截页 / 字段名变了），
+        // 不把原始响应打出来就完全无从定位——只记"响应缺少 accessToken"
+        // 会把真正的原因藏起来。这里截断到 600 字符，够看清顶层字段名。
+        let rawText = String(data: data, encoding: .utf8) ?? "<非 UTF-8 \(data.count)B>"
+        let keys = obj.keys.sorted().joined(separator: ",")
+        await logCampus(.error, "xllite", "POST \(path)",
+                        "未知响应形态 keys=[\(keys)] body=\(String(rawText.prefix(600)))")
         return nil
     }
 

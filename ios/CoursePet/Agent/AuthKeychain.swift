@@ -176,12 +176,17 @@ enum AuthStore {
 
     @MainActor
     static func logout(baseURL: String) async {
-        if let tokens = load(), !tokens.accessToken.isEmpty {
-            let url = URL(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines) + "/auth/logout")!
+        // 通知服务器注销是可选的：服务器连不上、地址为空、超时都不该阻塞本地登出。
+        // 这里必须先清本地——之前用 URL(string:)! 强解包，baseURL 为空时直接崩，
+        // 表现就是"点退出登录没反应"。
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let tokens = load(), !tokens.accessToken.isEmpty,
+           let url = URL(string: trimmed + "/auth/logout") {
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
+            request.timeoutInterval = 5   // 5 秒足够，连不上就放弃
             request.setValue("Bearer \(tokens.accessToken)", forHTTPHeaderField: "Authorization")
-            // 不关心服务器响应，清本地就行
             _ = try? await URLSession.shared.data(for: request)
         }
         clear()
