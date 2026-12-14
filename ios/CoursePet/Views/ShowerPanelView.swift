@@ -15,7 +15,13 @@ struct ShowerPanelView: View {
     @State private var errorMessage: String?
     @State private var loading = false
 
-    // 表单字段：用独立 String，避免给 Codable struct 加可变计算属性的双向绑定
+    // 短信登录字段
+    @State private var phone = ""
+    @State private var smsCode = ""
+    @State private var sendingCode = false
+    @State private var codeSent = false
+    @State private var loggingIn = false
+    @State private var showManualConfig = false
     @State private var projectIdStr = ""
     @State private var userIdStr = ""
     @State private var accountIdStr = ""
@@ -120,7 +126,7 @@ struct ShowerPanelView: View {
         }
     }
 
-    // MARK: 账号配置
+    // MARK: 账号配置（短信登录为主，手动配置收进折叠区）
 
     private var accountSection: some View {
         GlassCard(cornerRadius: 20, padding: 18) {
@@ -129,30 +135,97 @@ struct ShowerPanelView: View {
                     Image(systemName: "key.fill").foregroundColor(.indigo)
                     Text("趣智账号").font(.subheadline.weight(.semibold))
                 }
-                Text("从新理Lite 导出洗浴账号后填入；不填则无法查询余额与倒计时。")
+                Text("用手机号 + 短信验证码登录，登录后可查余额、正在洗浴和账单。")
                     .font(.caption2).foregroundColor(.secondary)
 
-                TextField("projectId", text: $projectIdStr)
-                    .keyboardType(.numberPad)
-                TextField("userId", text: $userIdStr)
-                    .keyboardType(.numberPad)
-                TextField("accountId", text: $accountIdStr)
-                    .keyboardType(.numberPad)
-                TextField("loginCode (32位)", text: $loginCode)
-                TextField("手机号", text: $telephone)
-                    .keyboardType(.numberPad)
+                TextField("手机号", text: $phone)
+                    .keyboardType(.phonePad)
+                    .textContentType(.telephoneNumber)
+
+                HStack(spacing: 10) {
+                    TextField("短信验证码", text: $smsCode)
+                        .keyboardType(.numberPad)
+                        .textContentType(.oneTimeCode)
+                    Button {
+                        Task { await sendCode() }
+                    } label: {
+                        if sendingCode {
+                            ProgressView().scaleEffect(0.7)
+                        } else {
+                            Text(codeSent ? "重新发送" : "获取验证码")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.indigo)
+                        }
+                    }
+                    .disabled(phone.count < 11 || sendingCode)
+                }
 
                 if let err = errorMessage {
                     Text(err).font(.caption2).foregroundColor(.red)
                 }
 
                 Button {
-                    Task { await saveAndLoad() }
+                    Task { await smsLogin() }
                 } label: {
-                    Text("保存并刷新").frame(maxWidth: .infinity)
+                    if loggingIn {
+                        ProgressView()
+                    } else {
+                        Text("登录").frame(maxWidth: .infinity)
+                    }
                 }
+                .disabled(phone.count < 11 || smsCode.count < 4 || loggingIn)
                 .buttonStyle(GlassButtonStyle())
+
+                // 高级：手动填账号参数（从抓包/其他工具导出）
+                DisclosureGroup("手动配置账号参数", isExpanded: $showManualConfig) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("从抓包或其他工具导出的趣智参数；一般用短信登录即可。")
+                            .font(.caption2).foregroundColor(.secondary)
+                        TextField("projectId", text: $projectIdStr).keyboardType(.numberPad)
+                        TextField("userId", text: $userIdStr).keyboardType(.numberPad)
+                        TextField("accountId", text: $accountIdStr).keyboardType(.numberPad)
+                        TextField("loginCode (32位)", text: $loginCode)
+                        TextField("手机号", text: $telephone).keyboardType(.phonePad)
+                        Button {
+                            Task { await saveAndLoad() }
+                        } label: {
+                            Text("保存并刷新").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(GlassButtonStyle())
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.caption)
             }
+        }
+    }
+
+    // MARK: 短信登录动作
+
+    private func sendCode() async {
+        sendingCode = true
+        errorMessage = nil
+        defer { sendingCode = false }
+        do {
+            try await QzxyClient.shared.sendSmsCode(phone: phone)
+            codeSent = true
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func smsLogin() async {
+        loggingIn = true
+        errorMessage = nil
+        defer { loggingIn = false }
+        do {
+            let acc = try await QzxyClient.shared.loginWithSms(phone: phone, code: smsCode)
+            saveAccount(acc)
+            await load()
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -165,6 +238,8 @@ struct ShowerPanelView: View {
         accountIdStr = String(acc.accountId)
         loginCode = acc.loginCode
         telephone = acc.telephone
+        // 已登录过就把手机号回填到短信登录框，方便重新登录
+        if phone.isEmpty { phone = acc.telephone }
     }
 
     private func load() async {
@@ -219,6 +294,7 @@ struct ShowerPanelView: View {
         await load()
     }
 
+    /// 保存账号（短信登录后写入，下次打开自动登录）
     private func loadSavedAccount() -> QzxyAccount? {
         guard let data = UserDefaults.standard.data(forKey: "qzxy.account"),
               let acc = try? JSONDecoder().decode(QzxyAccount.self, from: data),

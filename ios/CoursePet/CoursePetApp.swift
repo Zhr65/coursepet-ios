@@ -12,6 +12,8 @@ extension Notification.Name {
     static let coursepetIntelligentModeChanged = Notification.Name("coursepet.intelligentModeChanged")
     // 登录页"未配置服务器 / 已配置服务器"点击 → ContentView 切到设置 tab
     static let coursepetOpenSettings = Notification.Name("coursepet.openSettings")
+    /// 切到「学校」tab 时发出：学校页收到后静默刷新（电费数字会变）
+    static let coursepetSchoolTabAppeared = Notification.Name("coursepet.schoolTabAppeared")
 }
 
 @main
@@ -400,6 +402,12 @@ struct ContentView: View {
                 .tag(3)
             }
             .tint(Color(.systemIndigo))
+            // 切到「学校」tab 时发通知 → 学校页静默刷电量/数据
+            .onChange(of: selectedTab) { tab in
+                if tab == 2 {
+                    NotificationCenter.default.post(name: .coursepetSchoolTabAppeared, object: nil)
+                }
+            }
 
             // 全局下节课悬浮条：正在上课 / 课前 15 分钟内出现，点击跳课表 tab
             // 只在「事务」「我的」tab 显示——专注页有计时环、课表页自己有下节课视图，

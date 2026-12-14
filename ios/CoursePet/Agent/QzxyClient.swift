@@ -14,6 +14,7 @@
 //
 // 全部遵循项目约定：Codable + decodeIfPresent 兜底，字段缺失不会整块解码失败。
 import Foundation
+import CryptoKit
 
 // MARK: - 账号配置
 
@@ -152,6 +153,146 @@ actor QzxyClient {
     /// 用户信息
     func userInfo() async throws -> [String: Any] {
         try await get("/user/info")
+    }
+
+    // MARK: - 独立短信登录（不依赖新理Lite）
+
+    /// 发送短信验证码。协议参考开源 CampusKit 的 SmsLoginProtocol：
+    ///   POST /user/verification/code/get  form: telephone, typeId=3, platform=1,
+    ///   phoneSystem=android, version=6.5.28, secret=md5(前3位+后4位+"klcx")
+    func sendSmsCode(phone: String) async throws {
+        guard phone.count == 11, phone.hasPrefix("1") else {
+            throw QzxyError.network("请输入 11 位手机号")
+        }
+        var form = URLComponents()
+        form.queryItems = [
+            .init(name: "telephone", value: phone),
+            .init(name: "typeId", value: "3"),
+            .init(name: "platform", value: "1"),
+            .init(name: "phoneSystem", value: "android"),
+            .init(name: "version", value: "6.5.28"),
+            .init(name: "secret", value: Self.smsSecret(phone)),
+        ]
+        let obj = try await postFormRaw(path: "/user/verification/code/get",
+                                        body: form.percentEncodedQuery ?? "")
+        if let ok = obj["success"] as? Bool, ok == false {
+            let msg = (obj["errorMessage"] as? String) ?? (obj["message"] as? String) ?? "发送失败"
+            throw QzxyError.business(code: String(obj["errorCode"] as? Int ?? -1), message: msg)
+        }
+    }
+
+    /// 短信验证码登录。成功后返回并保存账号配置。
+    ///   POST /user/registerAndLogin  form: type=5, telephone, smsCode,
+    ///   phoneSystem=android, version=6.5.28
+    /// 响应里带 userId/loginCode/projectId/accountId（藏在 data / userAccount 里）。
+    @discardableResult
+    func loginWithSms(phone: String, code: String) async throws -> QzxyAccount {
+        var form = URLComponents()
+        form.queryItems = [
+            .init(name: "type", value: "5"),
+            .init(name: "telephone", value: phone),
+            .init(name: "smsCode", value: code),
+            .init(name: "phoneSystem", value: "android"),
+            .init(name: "version", value: "6.5.28"),
+        ]
+        let obj = try await postFormRaw(path: "/user/registerAndLogin",
+                                        body: form.percentEncodedQuery ?? "")
+        if let ok = obj["success"] as? Bool, ok == false {
+            let msg = (obj["errorMessage"] as? String) ?? (obj["message"] as? String) ?? "登录失败"
+            throw QzxyError.business(code: String(obj["errorCode"] as? Int ?? -1), message: msg)
+        }
+        // 从响应里递归找认证字段（字段层级不固定：data / userAccount / 顶层）
+        var acc = QzxyAccount()
+        acc.telephone = phone
+        func findInt(_ key: String) -> Int {
+            func dig(_ v: Any?, _ d: Int) -> Int? {
+                if d > 6 { return nil }
+                if let dict = v as? [String: Any] {
+                    if let x = dict[key] as? Int { return x }
+                    if let s = dict[key] as? String, let x = Int(s) { return x }
+                    for (_, child) in dict {
+                        if let x = dig(child, d + 1) { return x }
+                    }
+                }
+                return nil
+            }
+            return dig(obj, 0) ?? 0
+        }
+        func findStr(_ key: String) -> String {
+            func dig(_ v: Any?, _ d: Int) -> String? {
+                if d > 6 { return nil }
+                if let dict = v as? [String: Any] {
+                    if let x = dict[key] as? String, !x.isEmpty { return x }
+                    for (_, child) in dict {
+                        if let x = dig(child, d + 1) { return x }
+                    }
+                }
+                return nil
+            }
+            return dig(obj, 0) ?? ""
+        }
+        acc.userId = findInt("userId")
+        acc.projectId = findInt("projectId")
+        acc.accountId = findInt("accountId")
+        acc.loginCode = findStr("loginCode")
+        guard acc.userId > 0, !acc.loginCode.isEmpty else {
+            throw QzxyError.network("登录响应缺少 userId/loginCode，请重试")
+        }
+        // 若服务端没返回 projectId/accountId，尝试从 /user/info 补齐
+        self.account = acc
+        if acc.projectId <= 0 || acc.accountId <= 0 {
+            if let info = try? await userInfo() {
+                func dig(_ v: Any?, _ key: String, _ d: Int = 0) -> Any? {
+                    if d > 5 { return nil }
+                    if let dict = v as? [String: Any] {
+                        if let x = dict[key] { return x }
+                        for (_, child) in dict {
+                            if let x = dig(child, key, d + 1) { return x }
+                        }
+                    }
+                    return nil
+                }
+                if acc.projectId <= 0, let x = dig(info, "projectId") {
+                    acc.projectId = (x as? Int) ?? Int((x as? String) ?? "") ?? 0
+                }
+                if acc.accountId <= 0, let x = dig(info, "accountId") {
+                    acc.accountId = (x as? Int) ?? Int((x as? String) ?? "") ?? 0
+                }
+            }
+        }
+        self.account = acc
+        return acc
+    }
+
+    /// md5(手机号前3位 + 后4位 + "klcx")
+    private static func smsSecret(_ phone: String) -> String {
+        let s = (String(phone.prefix(3)) + String(phone.suffix(4)) + "klcx")
+        return Self.md5Hex(s)
+    }
+
+    private static func md5Hex(_ s: String) -> String {
+        // 用 CryptoKit 的 Insecure.MD5
+        let digest = Insecure.MD5.hash(data: Data(s.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 原始表单 POST（认证前也能调，不带账号参数）
+    private func postFormRaw(path: String, body: String) async throws -> [String: Any] {
+        guard let url = URL(string: baseURL + path) else {
+            throw QzxyError.network("URL 构造失败")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded; charset=UTF-8",
+                     forHTTPHeaderField: "Content-Type")
+        req.setValue("Mozilla/5.0 (Linux; Android 14; Mobile Safari/537.36)",
+                     forHTTPHeaderField: "User-Agent")
+        req.httpBody = body.data(using: .utf8)
+        let (data, _) = try await URLSession.shared.data(for: req)
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw QzxyError.network("响应不是 JSON")
+        }
+        return obj
     }
 
     /// 钱包余额

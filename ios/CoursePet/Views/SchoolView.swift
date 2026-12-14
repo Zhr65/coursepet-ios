@@ -80,6 +80,11 @@ struct SchoolView: View {
                 ringRotation = 360
             }
         }
+        // 每次切到学校页（tab 选中触发）都静默刷新一次电量——数据变了数字会滚动/高亮
+        .onReceive(NotificationCenter.default.publisher(for: .coursepetSchoolTabAppeared)) { _ in
+            guard store.isLoggedIn else { return }
+            Task { await store.refreshAll(force: true) }
+        }
     }
 
     // MARK: - 未绑定
@@ -360,11 +365,15 @@ struct SchoolView: View {
                     }
                     .frame(width: 22, height: 22)
                 }
-                Text(elec == nil ? "--" : String(format: "%.2f", elec!.remaining))
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
-                    .foregroundColor((elec?.isLow ?? false) ? .orange : .primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                if let elec {
+                    RollingNumber(value: elec.remaining, unit: "",
+                                  tint: elec.isLow ? .orange : .primary,
+                                  fontSize: 24)
+                } else {
+                    Text("--")
+                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .foregroundColor(.secondary)
+                }
                 Text(elec == nil ? "加载中…" : "\(elec!.unit) · \(elec!.roomLabel)")
                     .font(.caption2)
                     .foregroundColor(.secondary)

@@ -18,7 +18,9 @@ struct PlatformSyncSection: View {
     private var boundCount: Int { platformAccounts.count }
 
     var body: some View {
-        Section {
+        // 用 VStack 而不是 Section：现在挂在「生活」页的 ScrollView 作业列表里，
+        // Section 只在 Form/List 里有样式，在 ScrollView 里不起作用。
+        VStack(alignment: .leading, spacing: 0) {
             // 默认收起：作业页只留一行低调入口，点开才显示绑定/解绑/刷新
             DisclosureGroup(isExpanded: $platformExpanded) {
                 // 学习通
@@ -89,6 +91,9 @@ struct PlatformSyncSection: View {
                     }
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(GlassSurface(cornerRadius: 14, cheap: true))
         }
         .onAppear {
             let server = AgentConfigStore.loadServerConfig()

@@ -19,6 +19,14 @@ struct LifeView: View {
         case focus      // 专注（原独立 tab）
     }
     @State private var segment: Segment = .homework
+    @State private var dragOffset: CGFloat = 0       // 左右滑动时的跟手位移
+    @State private var isDragging = false
+
+    private static let segments: [Segment] = [.homework, .parcel, .focus]
+
+    private var segmentIndex: Int {
+        Self.segments.firstIndex(of: segment) ?? 0
+    }
 
     var body: some View {
         NavigationStack {
@@ -26,10 +34,40 @@ struct LifeView: View {
                 GlassBackdrop()
                     .ignoresSafeArea()
 
-                switch segment {
-                case .homework: homeworkList
-                case .parcel:   ParcelSection()
-                case .focus:    focusSection
+                GeometryReader { geo in
+                    let width = geo.size.width
+                    HStack(spacing: 0) {
+                        homeworkList.frame(width: width)
+                        ParcelSection().frame(width: width)
+                        focusSection.frame(width: width)
+                    }
+                    .frame(width: width * CGFloat(Self.segments.count), alignment: .leading)
+                    .offset(x: -CGFloat(segmentIndex) * width + dragOffset)
+                    .animation(.spring(response: 0.35, dampingFraction: 0.86), value: segment)
+                    .gesture(
+                        DragGesture(minimumDistance: 14)
+                            .onChanged { value in
+                                // 只跟水平方向，且带阻尼（拖到边界时更"黏"）
+                                let dx = value.translation.width
+                                let atEdge = (segmentIndex == 0 && dx > 0)
+                                    || (segmentIndex == Self.segments.count - 1 && dx < 0)
+                                isDragging = true
+                                dragOffset = atEdge ? dx * 0.25 : dx
+                            }
+                            .onEnded { value in
+                                isDragging = false
+                                let dx = value.translation.width
+                                let threshold = width * 0.22
+                                var next = segmentIndex
+                                if dx < -threshold, next < Self.segments.count - 1 { next += 1 }
+                                else if dx > threshold, next > 0 { next -= 1 }
+                                withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
+                                    segment = Self.segments[next]
+                                    dragOffset = 0
+                                }
+                                UISelectionFeedbackGenerator().selectionChanged()
+                            }
+                    )
                 }
             }
             .navigationTitle("")
@@ -118,6 +156,11 @@ struct LifeView: View {
     private var homeworkList: some View {
         ScrollView {
             LazyVStack(spacing: 8) {
+                // 课程平台绑定入口（学习通/智慧树）——之前搬家时被漏掉，
+                // 平台同步段没挂在任何页面上，用户找不到绑定入口
+                PlatformSyncSection()
+                    .padding(.horizontal, 8)
+
                 if pendingItems.isEmpty && doneItems.isEmpty {
                     emptyHomework
                 }
