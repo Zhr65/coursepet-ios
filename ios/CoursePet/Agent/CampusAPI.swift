@@ -773,48 +773,39 @@ actor CampusAPI {
         }
         postReq.httpBody = (form.percentEncodedQuery ?? "").data(using: .utf8)
 
-        // 不让 URLSession 自动跟随 302 —— ticket 在 Location 头里，跟丢了就没了
-        let delegate = NoRedirectDelegate()
-        let tmpSession = URLSession(configuration: {
+        // 让 URLSession **自动跟随重定向**（Python 成功案例就是这么做的）。
+        // 关键教训（2026-12-15）：之前为拿 ticket 用 NoRedirectDelegate 拦掉 302，
+        // 结果 ticket 回跳没被真正访问 → jw 域 JSESSIONID 没建立 → 空教室页只有
+        // 163 字节的登录提示 → 一直报"会话失效/登录未成功"。
+        // 正确做法：自动跟随 CAS → jw?ticket=... → jw 主页，cookie 自然落到共享罐子。
+        let autoSession = URLSession(configuration: {
             let c = URLSessionConfiguration.default
             c.httpCookieStorage = HTTPCookieStorage.shared
             c.httpShouldSetCookies = true
+            c.timeoutIntervalForRequest = 30
             return c
-        }(), delegate: delegate, delegateQueue: nil)
+        }())
 
-        let (bodyData, resp) = try await tmpSession.data(for: postReq)
+        let (bodyData, resp) = try await autoSession.data(for: postReq)
         guard let http = resp as? HTTPURLResponse else {
             throw CampusError.network("登录无响应")
         }
-        let location = http.value(forHTTPHeaderField: "Location") ?? ""
         if http.statusCode == 401 {
             throw CampusError.business(code: "bad_credentials", message: "学号或密码错误")
         }
-        // 兼容两种成功形态：
-        // ① 302 + Location 带 ticket（常见）
-        // ② 200 + body 里用 <script>window.location.href='...ticket=...'</script> 跳转
-        //    （实测 CAS 登录后返回的 134 字节就是这种 script 跳转，之前只认 Location 头 → 误报失败）
-        var redirectURL = location
-        if !redirectURL.contains("ticket=") {
-            let bodyText = String(data: bodyData, encoding: .utf8) ?? ""
-            if let m = Self.firstMatch(in: bodyText,
-                                       pattern: #"(https?://[^'"\s]+ticket=[A-Za-z0-9\-_]+)"#) {
-                redirectURL = m
-            } else if let m = Self.firstMatch(in: bodyText,
-                                              pattern: #"href=['"]([^'"]+ticket=[^'"]+)['"]"#) {
-                redirectURL = m
-            }
-        }
-        guard redirectURL.contains("ticket=") else {
+
+        // 判定登录成功：最终 URL 落到 jw 域（自动跟随后），或 body 里有 jw 主页特征。
+        let finalURL = http.url?.absoluteString ?? ""
+        let bodyText = String(data: bodyData, encoding: .utf8) ?? ""
+        let reachedJW = finalURL.contains(Self.jwHost) && finalURL.contains("ticket=")
+            || bodyText.contains("xsMain") || bodyText.contains("jsxsd")
+            || (finalURL.contains(Self.jwHost) && !finalURL.contains("/cas/login"))
+        guard reachedJW else {
+            // CAS 没跳到教务：返回体里若有错误文案就带上，方便诊断
             throw CampusError.business(code: "login_failed",
                                        message: "登录未成功（可能需要双因子验证或账号未激活）")
         }
-
-        // 4) 带 ticket 访问教务，建立 jw 域会话
-        guard let jwURL = URL(string: redirectURL) else { throw CampusError.network("回跳地址非法") }
-        var ticketReq = URLRequest(url: jwURL)
-        ticketReq.httpMethod = "GET"
-        _ = try await send(ticketReq, override: s)
+        await logCampus(.info, "jw", "CAS 登录", "成功，session 已建立")
     }
 
     // MARK: - Cookie 辅助（CAS → 教务跨会话传 cookie）
@@ -1006,20 +997,6 @@ actor CampusAPI {
             throw CampusError.crypto("密码加密失败")
         }
         return "__RSA__" + ct.base64EncodedString()
-    }
-}
-
-// MARK: - 禁止自动跟随 302
-
-/// 登录成功时 ticket 在 Location 头里，URLSession 默认会自动跟随并丢掉中间响应，
-/// 那样就拿不到 ticket 了。这里显式拦掉重定向。
-private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession,
-                    task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
     }
 }
 

@@ -388,13 +388,14 @@ enum SchoolCatalog {
           if (r2.header) { res = r2; break; }
         }
       }
-      // 周次上下文：页面切到第 N 周时，可见课块即该周真实课表 → parity 强制按 N 奇偶
+      // 周次上下文：仅用于诊断，绝不覆盖 parseBlocks 解析出的 parity。
+      //
+      // 关键教训（2026-12-15）：新疆理工教务页展示的是**完整课表**，每个格子自带
+      // 「1-16(单周)」「2,4,6,8...(周)」「1-16(周)」标注，parseBlocks 已经能精确
+      // 解析出每门课的单双周。旧代码在这里把所有 c.parity 强制改成页面周次奇偶
+      // （wk 奇数→single、偶数→double），直接抹掉了逐格解析的结果——
+      // 表现为「单周课在双周也显示」「双周课在单周也显示」。
       var wk = weekContextOf(document);
-      if (wk) {
-        res.courses.forEach(function(c){
-          c.parity = (wk % 2 === 1) ? 'single' : 'double';
-        });
-      }
       var diag = { tables: res.tables, header: res.header, sections: res.sections, week: wk,
                    cas: isCasDoc(document),
                    cols: res.cols || '',
