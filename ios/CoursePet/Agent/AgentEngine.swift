@@ -91,7 +91,18 @@ final class AgentEngine: ObservableObject {
         // V2 服务器模式：设置页填了服务器配置 → 转发给后端执行（ReAct 在服务端跑）
         let server = AgentConfigStore.loadServerConfig()
         if server.isConfigured {
-            await sendViaServer(outgoing, image: image, server: server)
+            let ok = await sendViaServer(outgoing, image: image, server: server)
+            if ok { return }
+            // 服务器这条路走不通（后端 LLM 上游挂了 / 服务器连不上 / token 过期）：
+            // 端侧如果自己配了模型，就地回落继续服务，别让用户对着报错发呆。
+            let local = AgentConfigStore.load()
+            if local.isConfigured {
+                displayMessages.append(ChatDisplayMessage(
+                    kind: .error,
+                    text: "服务器那边暂时不通（它的模型或网络出问题了），已切回本机模型继续。"))
+                await sendOnDevice(outgoing, image: image)
+                return
+            }
             return
         }
         // 端侧模式（V1）：ReAct 在本机执行，Key 存 Keychain
@@ -135,9 +146,11 @@ final class AgentEngine: ObservableObject {
                 history.append(.assistant(text))
                 return
             } catch {
+                // 说清楚是哪一环坏了：带图失败通常是模型不支持识图；纯文本失败多半是
+                // 地址/key/网络。笼统说"网络出了点问题"会让用户瞎折腾。
                 let text = imageData != nil
                     ? "这张图没能识别（当前模型可能不支持看图）：换个支持视觉的模型试试，或直接用文字告诉我。"
-                    : "网络出了点问题，请检查网络后重试。"
+                    : "连不上模型服务：检查 设置 → AI 管家 里的接口地址与 API Key，或换个模型再试。"
                 displayMessages.append(ChatDisplayMessage(kind: .error, text: text))
                 history.append(.assistant(text))
                 return
@@ -251,7 +264,9 @@ final class AgentEngine: ObservableObject {
 
     /// 服务器模式（V2）：本地只做 UI 展示，ReAct 循环与数据读写都在后端完成。
     /// 流式渲染：过程标签即时上屏，最终回答后到（服务器无流式端点时客户端自动回落）。
-    private func sendViaServer(_ text: String, image: UIImage? = nil, server: AgentConfigStore.ServerConfig) async {
+    /// 返回值：true = 服务器成功出了回答；false = 这条路走不通（调用方应回落到端侧）。
+    private func sendViaServer(_ text: String, image: UIImage? = nil,
+                               server: AgentConfigStore.ServerConfig) async -> Bool {
         isThinking = true
         defer { isThinking = false }
         let imageData = image.flatMap { AgentImageCompressor.compress($0) }
@@ -295,6 +310,7 @@ final class AgentEngine: ObservableObject {
             }
             if !receivedAny {
                 displayMessages.append(ChatDisplayMessage(kind: .error, text: "服务器返回了空回复，再问一次试试。"))
+                return false
             } else if !lastAnswer.isEmpty {
                 // 有活跃课程灵动岛时，让宠物在锁屏卡片上"开口"说出这条回复
                 LiveActivityManager.updateAgentReply(lastAnswer)
@@ -307,7 +323,9 @@ final class AgentEngine: ObservableObject {
                         await AgentMemoryStore.syncServerMirror()
                     }
                 }
+                return true
             }
+            return receivedAny
         } catch let error as URLError {
             // 把系统错误翻译成可操作的指引（失败也要有用：报错即指路）
             let hint: String
@@ -324,9 +342,11 @@ final class AgentEngine: ObservableObject {
                 hint = "去 设置 → AI 管家 → 服务器模式 检查三项配置，或清空地址回到端侧模式。"
             }
             displayMessages.append(ChatDisplayMessage(kind: .error, text: "服务器暂时够不着：\(hint)"))
+            return false
         } catch {
             let errorMsg = "服务器连接失败：\(error.localizedDescription)"
             displayMessages.append(ChatDisplayMessage(kind: .error, text: errorMsg))
+            return false
         }
     }
 

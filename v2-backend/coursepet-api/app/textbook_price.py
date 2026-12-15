@@ -3,9 +3,15 @@
 # 需求：点某门教材（如"软件项目管理"）→ 看到各大购物平台的价格 →
 # 点某一项直接跳到对应平台并搜索这本书。
 #
-# 实现：复用已有的 Tavily web_search（服务端能出网），按平台域名过滤结果，
-# 提取价格（¥12.34 / 12.34元 等），返回结构化列表给端侧渲染。
-# 端侧点击某一项时用 show_card 的 jump 逻辑跳到平台 App（淘宝/京东/拼多多）。
+# 数据源是两条通道，自动降级：
+#   ① Tavily 搜索 API（settings.tavily_api_key 配了才有）—— 准确，直接给商品链接
+#   ② 服务器的 LLM（settings.llm_base_url + llm_api_key + llm_model）——
+#      让模型联网搜并按 JSON 格式返回。LLM 不通时返回可读原因，端侧显示"未配置搜索服务"。
+#
+# 为什么不做「直接抓平台搜索页」：实测京东/淘宝/拼多多/当当的搜索页价格是 JS 渲染的，
+# HTML 里没有价格；它们的搜索 API 也都有风控（京东 api.m.jd.com 直接返回 30）。
+# 靠爬是拿不到的，只能靠搜索服务或模型。
+import json
 import re
 from urllib.parse import quote_plus
 
@@ -41,59 +47,156 @@ def _extract_price(text: str):
         return None
 
 
+def _platform_by_domain(url: str):
+    for p in PLATFORMS:
+        if any(d in url for d in p["domains"]):
+            return p
+    return None
+
+
+def _build_platforms(items: list[dict]) -> list[dict]:
+    """把扁平的商品条目按平台归类。"""
+    buckets: dict[str, list] = {p["key"]: [] for p in PLATFORMS}
+    for it in items:
+        url = str(it.get("url") or "")
+        title = str(it.get("title") or "")
+        platform_name = str(it.get("platform") or "")
+        price = it.get("price")
+        try:
+            price = float(price) if price is not None else None
+        except (TypeError, ValueError):
+            price = _extract_price(f"{title} {url}")
+
+        p = None
+        # 先按 URL 域名判定（最可靠），再按模型给的平台名兜底
+        p = _platform_by_domain(url)
+        if p is None and platform_name:
+            for cand in PLATFORMS:
+                if cand["name"] in platform_name or platform_name in cand["name"]:
+                    p = cand
+                    break
+        if p is None:
+            continue
+        buckets[p["key"]].append({"title": title, "url": url, "price": price})
+
+    platforms = []
+    for p in PLATFORMS:
+        its = buckets[p["key"]]
+        if not its:
+            continue
+        prices = [i["price"] for i in its if i["price"] is not None]
+        platforms.append({
+            "key": p["key"],
+            "name": p["name"],
+            "scheme": p["scheme"],
+            "web": p["web"],          # {q} 由调用方用原始书名替换
+            "items": its[:6],
+            "minPrice": min(prices) if prices else None,
+        })
+    return platforms
+
+
+async def _search_tavily(query: str) -> dict:
+    """通道①：Tavily 搜索。"""
+    async with httpx.AsyncClient(timeout=20) as client:
+        resp = await client.post(
+            "https://api.tavily.com/search",
+            headers={"Authorization": f"Bearer {settings.tavily_api_key}"},
+            json={"query": f"{query} 价格 京东 淘宝 拼多多 当当 价格",
+                  "max_results": 12, "include_answer": "basic"},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def _search_llm(query: str) -> dict:
+    """通道②：让服务器配的 LLM 联网搜价格。"""
+    if not settings.llm_api_key or not settings.llm_base_url:
+        raise RuntimeError("LLM 未配置")
+    system = (
+        "你是教材比价助手。联网搜索这本教材在京东、淘宝、拼多多、当当等平台的实际售价。\n"
+        "只输出 JSON，不要任何解释文字：\n"
+        '{"items":[{"platform":"京东","title":"书名","price":29.9,"url":"https://商品链接"}]}\n'
+        "找不到就输出 {\"items\":[]}。price 是数字（去掉 ¥ 符号），url 要真实商品页地址。"
+    )
+    payload = {
+        "model": settings.llm_model,
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": f"「{query}」这本教材，各平台售价分别是多少？"}],
+        "max_tokens": 1500,
+        "temperature": 0,
+    }
+    async with httpx.AsyncClient(timeout=60) as client:
+        resp = await client.post(
+            settings.llm_base_url.rstrip("/") + "/chat/completions",
+            headers={"Authorization": f"Bearer {settings.llm_api_key}",
+                     "Content-Type": "application/json"},
+            json=payload,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    content = data["choices"][0]["message"]["content"]
+    # 模型可能包 ```json 代码块
+    m = re.search(r"\{.*\}", content, re.S)
+    if not m:
+        raise RuntimeError("模型没返回 JSON")
+    return json.loads(m.group(0))
+
+
 async def compare_book_prices(query: str) -> dict:
     """搜某本书在各平台的价格。返回 {platforms: [...], cheapest: {...}}。"""
     query = (query or "").strip()
     if not query:
         return {"platforms": [], "cheapest": None, "note": "没有给出书名"}
 
-    if not settings.tavily_api_key:
-        return {"platforms": [], "cheapest": None,
-                "note": "搜索服务未配置（服务器 .env 需要 TAVILY_API_KEY）"}
+    items: list[dict] = []
+    answer = ""
+    note = ""
+    source = ""
 
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.post(
-                "https://api.tavily.com/search",
-                headers={"Authorization": f"Bearer {settings.tavily_api_key}"},
-                json={"query": f"{query} 价格 京东 淘宝 拼多多 当当 价格",
-                      "max_results": 12, "include_answer": "basic"},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-    except Exception as e:  # noqa: BLE001 —— 失败给可读原因，端侧展示
-        return {"platforms": [], "cheapest": None, "note": f"搜索服务暂时不可用：{e}"}
-
-    buckets: dict[str, list] = {p["key"]: [] for p in PLATFORMS}
-    for r in data.get("results", []):
-        url = r.get("url") or ""
-        title = r.get("title") or ""
-        content = str(r.get("content") or "")[:300]
-        price = _extract_price(f"{title} {content}")
-        for p in PLATFORMS:
-            if any(d in url for d in p["domains"]):
-                buckets[p["key"]].append({
+    # ① Tavily
+    if settings.tavily_api_key:
+        try:
+            data = await _search_tavily(query)
+            answer = data.get("answer") or ""
+            for r in data.get("results", []):
+                title = r.get("title") or ""
+                content = str(r.get("content") or "")[:300]
+                items.append({
+                    "platform": "",
                     "title": title,
-                    "url": url,
-                    "price": price,
-                    "snippet": content[:120],
+                    "price": _extract_price(f"{title} {content}"),
+                    "url": r.get("url") or "",
                 })
-                break
+            source = "tavily"
+        except Exception as e:  # noqa: BLE001 —— 降级到 LLM
+            note = f"搜索服务暂时不可用（{e}）"
 
-    platforms = []
-    for p in PLATFORMS:
-        items = buckets[p["key"]]
-        if not items:
-            continue
-        prices = [i["price"] for i in items if i["price"] is not None]
-        platforms.append({
-            "key": p["key"],
-            "name": p["name"],
-            "scheme": p["scheme"],
-            "web": p["web"].replace("{q}", quote_plus(query)),
-            "items": items[:5],
-            "minPrice": min(prices) if prices else None,
-        })
+    # ② LLM 兜底
+    if not items:
+        try:
+            data = await _search_llm(query)
+            raw_items = data.get("items") or []
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                items.append({
+                    "platform": str(it.get("platform") or ""),
+                    "title": str(it.get("title") or query),
+                    "price": it.get("price"),
+                    "url": str(it.get("url") or ""),
+                })
+            source = "llm"
+            note = ""
+        except Exception as e:  # noqa: BLE001 —— 两条通道都失败
+            return {"platforms": [], "cheapest": None,
+                    "note": (note + "；" if note else "") +
+                            f"联网比价通道不可用（{e}）。管理员需配置 TAVILY_API_KEY 或可用的 LLM。"}
+
+    platforms = _build_platforms(items)
+    # web 搜索链接要用原始书名，不是商品标题
+    for pf in platforms:
+        pf["web"] = pf["web"].replace("{q}", quote_plus(query))
 
     cheapest = None
     priced = [pf for pf in platforms if pf["minPrice"] is not None]
@@ -104,6 +207,7 @@ async def compare_book_prices(query: str) -> dict:
     return {
         "platforms": platforms,
         "cheapest": cheapest,
-        "answer": data.get("answer") or "",
-        "note": "" if platforms else "没搜到该书的商品链接，换个书名关键词再试",
+        "answer": answer,
+        "source": source,
+        "note": note if platforms else (note or "没搜到该书的商品链接，换个书名关键词再试"),
     }
