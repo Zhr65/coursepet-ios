@@ -432,13 +432,13 @@ actor CampusAPI {
         if let first = nums.first, let n = Int(first) {
             // 大节编号 1..5 → 对应节次 1-2 / 3-4 ...；节次编号 1..10
             let part = n <= 5 ? n : (n + 1) / 2
-            return (Self.sectionStart[min(max(part, 1), 5)],
-                    Self.sectionEnd[min(max(part, 1), 5)])
+            let p = min(max(part, 1), 5)
+            return (Self.sectionStart[p] ?? "08:00", Self.sectionEnd[p] ?? "09:40")
         }
         // "第三大节" 中文数字
         let cn = ["一": 1, "二": 2, "三": 3, "四": 4, "五": 5]
         for (k, v) in cn where sec.contains(k) {
-            return (Self.sectionStart[v], Self.sectionEnd[v])
+            return (Self.sectionStart[v] ?? "08:00", Self.sectionEnd[v] ?? "09:40")
         }
         return ("08:00", "09:40")
     }
