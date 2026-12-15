@@ -383,6 +383,27 @@ class DataManager: ObservableObject {
         Self.onCoursesChanged?()
     }
 
+    /// 导入课表用：按业务键合并（同名+同星期+同开始时间+同单双周+同起止周），
+    /// 已存在则覆盖（教务/AI 识别为准），不存在则追加——避免重复导入后课表翻倍。
+    func mergeImportedCourses(_ newCourses: [Course]) {
+        var existing = courses
+        for c in newCourses {
+            if let idx = existing.firstIndex(where: {
+                $0.name == c.name && $0.dayOfWeek == c.dayOfWeek
+                    && $0.startTime == c.startTime
+                    && $0.weekParity == c.weekParity
+                    && $0.startWeek == c.startWeek && $0.endWeek == c.endWeek
+            }) {
+                var merged = c
+                merged.id = existing[idx].id
+                existing[idx] = merged
+            } else {
+                existing.append(c)
+            }
+        }
+        replaceCourses(existing)
+    }
+
     /// 更新课程（编辑保存）：按 id 原位替换，保持列表顺序
     func updateCourse(_ course: Course) {
         if let index = courses.firstIndex(where: { $0.id == course.id }) {

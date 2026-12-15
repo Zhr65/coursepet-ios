@@ -89,7 +89,7 @@ enum QzxyError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notConfigured:
-            return "还没配置趣智账号。请从新理Lite 导出洗浴账号后填入。"
+            return "还没登录趣智账号。请用手机号 + 短信验证码登录。"
         case .network(let m):
             return "网络错误：\(m)"
         case .business(let code, let message):
@@ -158,8 +158,9 @@ actor QzxyClient {
     // MARK: - 独立短信登录（不依赖新理Lite）
 
     /// 发送短信验证码。协议参考开源 CampusKit 的 SmsLoginProtocol：
-    ///   POST /user/verification/code/get  form: telephone, typeId=3, platform=1,
-    ///   phoneSystem=android, version=6.5.28, secret=md5(前3位+后4位+"klcx")
+    ///   GET /user/verification/code/get?telephone=...&typeId=3&platform=1&
+    ///   phoneSystem=android&version=6.5.28&secret=md5(前3位+后4位+"klcx")
+    /// 实测 POST 会返回 errorCode=5「请求方式错误」，这个接口必须用 GET。
     func sendSmsCode(phone: String) async throws {
         guard phone.count == 11, phone.hasPrefix("1") else {
             throw QzxyError.network("请输入 11 位手机号")
@@ -173,12 +174,29 @@ actor QzxyClient {
             .init(name: "version", value: "6.5.28"),
             .init(name: "secret", value: Self.smsSecret(phone)),
         ]
-        let obj = try await postFormRaw(path: "/user/verification/code/get",
-                                        body: form.percentEncodedQuery ?? "")
+        let obj = try await getRaw(path: "/user/verification/code/get",
+                                   query: form.percentEncodedQuery ?? "")
         if let ok = obj["success"] as? Bool, ok == false {
             let msg = (obj["errorMessage"] as? String) ?? (obj["message"] as? String) ?? "发送失败"
             throw QzxyError.business(code: String(obj["errorCode"] as? Int ?? -1), message: msg)
         }
+    }
+
+    /// 无账号的原始 GET（发验证码用）
+    private func getRaw(path: String, query: String) async throws -> [String: Any] {
+        guard let url = URL(string: baseURL + path + (query.isEmpty ? "" : "?" + query)) else {
+            throw QzxyError.network("URL 构造失败")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        req.setValue("Mozilla/5.0 (Linux; Android 14; Mobile Safari/537.36)",
+                     forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await URLSession.shared.data(for: req)
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw QzxyError.network("响应不是 JSON")
+        }
+        return obj
     }
 
     /// 短信验证码登录。成功后返回并保存账号配置。

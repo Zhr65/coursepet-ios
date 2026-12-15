@@ -198,9 +198,10 @@ final class CampusStore: ObservableObject {
         let remote = result.courses
         let dm = DataManager.shared
         // 写入教务给的开学日期（calendar.classesStartOn / firstMonday）。
-        // 不写的话课表永远显示"第 1 周"。
+        // 必须更新 @Published 属性 + 保存，否则 UI 周次停在"第 1 周"。
         if !result.semesterStart.isEmpty, dm.semesterStartDate != result.semesterStart {
-            dm.setSemesterStartDate(result.semesterStart)
+            dm.semesterStartDate = result.semesterStart
+            dm.savePublishedState()
         }
         guard !remote.isEmpty else { return 0 }
         // CampusStore 本身是 @MainActor，这里已在主线程，不需要再包 MainActor.run

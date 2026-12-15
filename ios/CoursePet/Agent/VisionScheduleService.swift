@@ -40,26 +40,28 @@ enum VisionScheduleService {
         guard let base64 = compressToBase64(image) else { throw VisionScheduleError.compressionFailed }
 
         let systemPrompt = """
-        你是课表识别助手。从用户发的课表照片中提取每一门课，输出严格的 JSON 数组，每个元素包含：
+        你是课表识别助手。从用户发的课表照片中**完整**提取每一门课，输出严格的 JSON 对象 {"courses":[...]}，每个元素包含：
         - name: 课名（完整，如"高等数学(下)"）
         - dayOfWeek: 星期几（1=周一 … 7=周日，课表第一列是周一）
-        - period: 第几节（1-5，按以下固定作息映射：第1节10:00-11:40，第2节12:00-13:40，第3节16:00-17:40，第4节18:00-19:40，第5节20:30-22:00）
+        - period: 第几大节（1-5，按以下固定作息映射：第1节10:00-11:40，第2节12:00-13:40，第3节16:00-17:40，第4节18:00-19:40，第5节20:30-22:00）
         - teacher: 教师（找不到留空字符串）
         - location: 教室（找不到留空字符串）
         - startWeek: 起始周（默认1）
         - endWeek: 结束周（默认20）
         - weekParity: "both"（每周）或 "single"（单周）或 "double"（双周），默认 both
 
-        严格规则：
-        1. 节次 period 只认 1-5，按固定作息表反推，别自己猜时间
-        2. 周次解析："1-16周单" → startWeek=1 endWeek=16 weekParity=single；"每周"或没写 → weekParity=both
-        3. 同名同星期同节次的课去重（合并成一条）
-        4. 只输出 JSON，别加任何解释文字
-        5. 完全识别不出来就输出空数组 []
+        严格规则（非常重要）：
+        1. 节次 period 只认 1-5，按固定作息表反推，别自己猜时间。
+        2. **周次必须逐格精确解析**：看到「1-16(单周)」→ startWeek=1 endWeek=16 weekParity="single"；「1-16(双周)」→ "double"；「1-16(周)」/「1-16周」/「1-16」→ "both"；「2,4,6,8(双周)」→ startWeek=2 endWeek=8 weekParity="double"；「3-16(单周)」→ startWeek=3 endWeek=16 weekParity="single"。**不要遗漏单双周标记**。
+        3. 一门课如果同时有单周和双周两个格子，分别输出两条（weekParity 不同），不要合并。
+        4. 逐个格子扫描全部 7 天 × 5 大节，**不要遗漏任何格子**；同一姓名的课出现在不同星期/节次都要输出。
+        5. 课名、教室、教师看不清时宁可保留能看清的文字，不要瞎编。
+        6. 只输出 JSON，别加任何解释文字。
+        7. 完全识别不出来就输出 {"courses":[]}。
         """
 
         let userContent: [[String: Any]] = [
-            ["type": "text", "text": "这是我的课表照片，提取成 JSON 数组。"],
+            ["type": "text", "text": "这是我的课表照片，请完整提取所有课程（含单双周）成 JSON。"],
             ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(base64)"]]
         ]
 
@@ -69,8 +71,8 @@ enum VisionScheduleService {
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userContent],
             ],
-            "temperature": 0.1,   // 识别要确定性
-            "max_tokens": 2000,
+            "temperature": 0.0,   // 识别要确定性
+            "max_tokens": 4000,
             "response_format": ["type": "json_object"]
         ]
         if config.visionModel.lowercased().hasPrefix("glm") {

@@ -166,20 +166,24 @@ struct CourseImportConfirmView: View {
                 ForEach(0..<5, id: \.self) { row in
                     HStack(spacing: 2) {
                         ForEach(0..<7, id: \.self) { col in
-                            // 从 courses 里找当天该节的课
+                            // 同一格可能同时有单周课和双周课（两个学期周次各上一次）
                             let day = col + 1
                             let period = row + 1
-                            let matched = courses.first { courseInPeriod($0, day: day, period: period) }
+                            let matched = courses.filter { courseInPeriod($0, day: day, period: period) }
 
                             Group {
-                                if let course = matched {
-                                    courseThumbnail(course)
-                                } else {
+                                if matched.isEmpty {
                                     Color.clear
+                                } else {
+                                    VStack(spacing: 2) {
+                                        ForEach(matched.prefix(2)) { course in
+                                            courseThumbnail(course)
+                                        }
+                                    }
                                 }
                             }
                             .frame(maxWidth: .infinity)
-                            .frame(height: 44)
+                            .frame(height: max(44, CGFloat(min(matched.count, 2)) * 40))
                         }
                     }
                 }
@@ -267,7 +271,7 @@ struct CourseImportConfirmView: View {
             }
 
             Button {
-                DataManager.shared.appendCourses(courses)
+                DataManager.shared.mergeImportedCourses(courses)
                 dismiss()
             } label: {
                 HStack(spacing: 4) {

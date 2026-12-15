@@ -87,14 +87,16 @@ struct SettingsView: View {
         }
     }
 
-    /// 分组头：白字+投影保证照片背景上可读，18pt 顶距拉开分组（ScrollView 需自带横向 16pt，List 时代由系统 inset 提供）
+    /// 分组头：用主色而非白字+投影（浅色渐变背景上白字发虚、看起来像没渲染）。
     private func sectionHeader(_ title: String) -> some View {
         Text(title)
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(.white.opacity(0.92))
-            .shadow(color: .black.opacity(0.35), radius: 3, x: 0, y: 1)
-            .padding(.top, 18)
-            .padding(.horizontal, 16)
+            .foregroundStyle(.primary.opacity(0.85))
+            .textCase(.uppercase)
+            .tracking(0.6)
+            .padding(.top, 20)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 4)
     }
 
     /// 统一的行标签：彩色圆角图标 + 标题。
@@ -138,20 +140,19 @@ struct SettingsView: View {
                 // ── 顶部大标题 ──
                     VStack(alignment: .leading, spacing: 2) {
                         Text("设置")
-                            .font(.title)
-                            .fontWeight(.bold)
+                            .font(.largeTitle.bold())
+                            .foregroundColor(.primary)
                         Text("个性化你的课表与宠物")
-                            .font(.caption)
-                            .foregroundColor(.white.opacity(0.92))
-                            .shadow(color: .black.opacity(0.35), radius: 3, x: 0, y: 1)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 6)
-                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 18)
 
                 // ── 核心（形象 / 动画速度 / 宠物名 / 学期日期 集中一组）──
                 sectionHeader("核心")
-                    Group {
+                    VStack(alignment: .leading, spacing: 0) {
                         settingRow(icon: "pawprint.fill", tint: .pink, title: "宠物名字") {
                             TextField("起个名字", text: nameBinding)
                                 .multilineTextAlignment(.trailing)
@@ -231,7 +232,7 @@ struct SettingsView: View {
                     // 仅管理员可见：其他用户装这个 App 也装得到（ipa 一样），
                     // 但不是管理员的 AccountStore.load().isAdmin == false，入口直接消失
                     if AuthStore.load()?.isAdmin == true {
-                        Group {
+                        VStack(alignment: .leading, spacing: 0) {
                             Button {
                                 showInviteManager = true
                             } label: {
@@ -327,10 +328,10 @@ struct SettingsView: View {
                 }
 
                 sectionHeader("自动化")
-                    Group {
+                    VStack(alignment: .leading, spacing: 0) {
                         // 通知与播报（默认折叠，点开才显示五个开关）
                         DisclosureGroup(isExpanded: $reminderOpen) {
-                            Group {
+                            VStack(alignment: .leading, spacing: 0) {
                                 Toggle("上课提醒（提前 15 分钟）", isOn: reminderBinding)
                                 Toggle("DDL 轰炸（截止三连催）", isOn: ddlBombBinding)
                                 Toggle("事件提醒（新作业等变化宠物主动说）", isOn: eventNudgeBinding)
@@ -415,7 +416,7 @@ struct SettingsView: View {
                         Text("将把你的当前位置存为提醒点，走进该范围时提醒下一节课。")
                     }
                     // Siri 快捷指令放段尾（高级功能不抢主信息）
-                    Group {
+                    VStack(alignment: .leading, spacing: 0) {
                         ShortcutsLink()
                         Text("支持对 Siri 说「今天有什么课」「记待办」「记一笔花销」，也可在快捷指令 App 里组合自动化")
                             .font(.caption2)
@@ -427,7 +428,7 @@ struct SettingsView: View {
                 // ── 灵动岛诊断（默认折叠；无 Mac 环境的远程排障面板）──
                 sectionHeader("诊断")
                     DisclosureGroup(isExpanded: $diagnosticOpen) {
-                        Group {
+                        VStack(alignment: .leading, spacing: 0) {
                             let enabled = ActivityAuthorizationInfo().areActivitiesEnabled
                             Label(
                                 enabled ? "系统实时活动权限：已开启" : "系统实时活动权限：未开启（去 系统设置→CoursePet 打开）",
@@ -531,7 +532,7 @@ struct SettingsView: View {
 
                 // ── 外观 ──
                 sectionHeader("外观")
-                    Group {
+                    VStack(alignment: .leading, spacing: 0) {
                         Toggle(isOn: dmBinding(\.darkMode)) {
                             rowLabel(icon: "moon.fill", tint: .indigo, title: "深色模式")
                         }
@@ -563,7 +564,7 @@ struct SettingsView: View {
 
                 // ── 校园账号 ──
                 sectionHeader("校园账号")
-                    Group {
+                    VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 10) {
                             SettingIcon(color: campusStore.isLoggedIn ? .green : .gray,
                                         systemImage: "graduationcap.fill")
@@ -619,7 +620,7 @@ struct SettingsView: View {
 
                 // ── 数据 ──
                 sectionHeader("数据")
-                    Group {
+                    VStack(alignment: .leading, spacing: 0) {
                         // 存储模式诊断：App Group 权限无效时数据走本地沙盒（仍持久，仅小组件不共享）
                         HStack(spacing: 10) {
                             SettingIcon(color: StorageLocation.usesAppGroup ? .green : .orange,
@@ -669,7 +670,7 @@ struct SettingsView: View {
 
                 // ── 危险操作（独立分组，与数据备份拉开距离）──
                 sectionHeader("危险操作")
-                    Group {
+                    VStack(alignment: .leading, spacing: 0) {
                         Button(role: .destructive) {
                             showResetConfirm = true
                         } label: {

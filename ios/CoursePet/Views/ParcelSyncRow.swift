@@ -52,7 +52,14 @@ struct CainiaoSyncRow: View {
                         .foregroundColor(.secondary)
                         .lineLimit(2)
                 }
+                Spacer()
+            }
 
+            Text("淘宝/天猫订单直连菜鸟同步；拼多多、抖音等平台只要包裹走菜鸟驿站也会自动汇总。京东物流等非菜鸟渠道请在对应 App 查看。")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
                 Spacer()
 
                 if syncing {

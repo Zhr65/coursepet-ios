@@ -415,6 +415,7 @@ struct GlassButtonStyle: ButtonStyle {
                 .overlay(
                     Capsule()
                         .strokeBorder(Color.white.opacity(configuration.isPressed ? 0.38 : 0.30), lineWidth: 1))
+                .clipShape(Capsule())
                 .shadow(color: Color(red: 0.07, green: 0.07, blue: 0.10).opacity(configuration.isPressed ? 0.08 : 0.14),
                         radius: configuration.isPressed ? 10 : 14, x: 0, y: configuration.isPressed ? 5 : 8)
             )

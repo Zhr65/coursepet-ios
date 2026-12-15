@@ -429,8 +429,14 @@ actor CampusAPI {
     private static func sectionTimes(_ sec: String) -> (String, String) {
         // "05-06节" / "1-2节" / "第一大节"
         let nums = sec.components(separatedBy: CharacterSet.decimalDigits.inverted).filter { !$0.isEmpty }
+        // 两个数字 = 小节范围（01-02 → 大节1，05-06 → 大节3）
+        if nums.count >= 2, let a = Int(nums[0]), let b = Int(nums[1]) {
+            let part = (min(a, b) + 1) / 2
+            let p = min(max(part, 1), 5)
+            return (Self.sectionStart[p] ?? "08:00", Self.sectionEnd[p] ?? "09:40")
+        }
         if let first = nums.first, let n = Int(first) {
-            // 大节编号 1..5 → 对应节次 1-2 / 3-4 ...；节次编号 1..10
+            // 单个数字：大节编号 1..5 或小节编号
             let part = n <= 5 ? n : (n + 1) / 2
             let p = min(max(part, 1), 5)
             return (Self.sectionStart[p] ?? "08:00", Self.sectionEnd[p] ?? "09:40")
@@ -458,6 +464,14 @@ actor CampusAPI {
         if nums.isEmpty { return (1, 16, parity) }
         let sw = nums.min() ?? 1
         let ew = nums.max() ?? 16
+        // 离散周列表（如 "2,4,6,8,10,12,14,16(周)"）没写"双周"两字，
+        // 但所有周次都是偶数 → 就是双周课；全是奇数 → 单周课。
+        if parity == .both, nums.count >= 3 {
+            let allEven = nums.allSatisfy { $0 % 2 == 0 }
+            let allOdd = nums.allSatisfy { $0 % 2 == 1 }
+            if allEven { parity = .double }
+            else if allOdd { parity = .single }
+        }
         return (sw, ew, parity)
     }
 
@@ -761,7 +775,7 @@ actor CampusAPI {
             return c
         }(), delegate: delegate, delegateQueue: nil)
 
-        let (_, resp) = try await tmpSession.data(for: postReq)
+        let (bodyData, resp) = try await tmpSession.data(for: postReq)
         guard let http = resp as? HTTPURLResponse else {
             throw CampusError.network("登录无响应")
         }
@@ -769,14 +783,28 @@ actor CampusAPI {
         if http.statusCode == 401 {
             throw CampusError.business(code: "bad_credentials", message: "学号或密码错误")
         }
-        guard location.contains("ticket=") else {
-            // 200 且没有 ticket：通常是 MFA 或账号未激活
+        // 兼容两种成功形态：
+        // ① 302 + Location 带 ticket（常见）
+        // ② 200 + body 里用 <script>window.location.href='...ticket=...'</script> 跳转
+        //    （实测 CAS 登录后返回的 134 字节就是这种 script 跳转，之前只认 Location 头 → 误报失败）
+        var redirectURL = location
+        if !redirectURL.contains("ticket=") {
+            let bodyText = String(data: bodyData, encoding: .utf8) ?? ""
+            if let m = Self.firstMatch(in: bodyText,
+                                       pattern: #"(https?://[^'"\s]+ticket=[A-Za-z0-9\-_]+)"#) {
+                redirectURL = m
+            } else if let m = Self.firstMatch(in: bodyText,
+                                              pattern: #"href=['"]([^'"]+ticket=[^'"]+)['"]"#) {
+                redirectURL = m
+            }
+        }
+        guard redirectURL.contains("ticket=") else {
             throw CampusError.business(code: "login_failed",
                                        message: "登录未成功（可能需要双因子验证或账号未激活）")
         }
 
         // 4) 带 ticket 访问教务，建立 jw 域会话
-        guard let jwURL = URL(string: location) else { throw CampusError.network("回跳地址非法") }
+        guard let jwURL = URL(string: redirectURL) else { throw CampusError.network("回跳地址非法") }
         var ticketReq = URLRequest(url: jwURL)
         ticketReq.httpMethod = "GET"
         _ = try await send(ticketReq, override: s)
