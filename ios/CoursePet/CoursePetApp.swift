@@ -132,6 +132,8 @@ struct CoursePetApp: App {
                 Task { await ProactiveEngine.check(dataManager: dataManager) }
                 // 位置提醒：回前台重建围栏（手动杀掉 App 导致围栏失效后自愈）
                 LocationReminderManager.shared.bootstrap()
+                // 已取件 24 小时后自动清理（用户不用手动删）
+                dataManager.cleanupPickedParcels()
                 // 彩蛋成就：早上 8 点前打开 App 解锁「早起鸟」（静默解锁，成就墙可见）
                 if Calendar.current.component(.hour, from: Date()) < 8 {
                     AchievementManager.unlockIfNeeded("early_bird")

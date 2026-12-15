@@ -22,6 +22,9 @@ struct CampusElectricity: Codable, Sendable {
     var cardBalance: Double = 0
     /// 金额档位（元），来自 server amountOptions
     var amountOptions: [Double] = []
+    /// 可用支付方式（code, name）：01=支付宝 02=微信。电费也支持第三方支付，
+    /// 只有选"余额支付"才需要 6 位一卡通密码。
+    var payMethods: [(code: String, name: String)] = []
 
     private enum CodingKeys: String, CodingKey {
         case remaining, unit, price, building, level, room, cardBalance, amountOptions
@@ -39,6 +42,7 @@ struct CampusElectricity: Codable, Sendable {
         room = (try? c.decodeIfPresent(String.self, forKey: .room)) ?? ""
         cardBalance = (try? c.decodeIfPresent(Double.self, forKey: .cardBalance)) ?? 0
         amountOptions = (try? c.decodeIfPresent([Double].self, forKey: .amountOptions)) ?? []
+        payMethods = []
     }
 
     /// 房间显示名："5号宿舍楼 · 409房间"

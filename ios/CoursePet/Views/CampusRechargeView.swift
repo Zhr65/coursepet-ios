@@ -22,8 +22,8 @@ struct CampusRechargeView: View {
     @State private var customAmount: String = ""
     /// 支付密码（6 位）——只在内存
     @State private var payPwd: String = ""
-    /// 校园卡充值的支付方式 code（01=支付宝 02=微信）
-    @State private var payMethod: String = "01"
+    /// 校园卡充值的支付方式 code（01=支付宝 02=微信）；电费默认余额支付（balance）
+    @State private var payMethod: String = "balance"
     @State private var busy = false
     @State private var resultText: String?
     @State private var resultOK = false
@@ -63,6 +63,7 @@ struct CampusRechargeView: View {
                 }
             }
             .task { await loadOptions() }
+            .dismissKeyboardOnTap()
         }
     }
 
@@ -93,13 +94,13 @@ struct CampusRechargeView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
                     if target == .electricity {
-                        Text(String(format: "%.2f 度", store.electricity?.remaining ?? 0))
-                            .font(.title3.weight(.bold))
-                            .foregroundColor((store.electricity?.isLow ?? false) ? .orange : .indigo)
+                        // 数字动画：进页面时从小滚到当前值（用户要求"点进去后数字从较小的值变到现在的数字值"）
+                        RollingNumber(value: store.electricity?.remaining ?? 0, unit: "度",
+                                      tint: (store.electricity?.isLow ?? false) ? .orange : .indigo,
+                                      fontSize: 22)
                     } else {
-                        Text(String(format: "¥%.2f", store.card?.mainBalance ?? 0))
-                            .font(.title3.weight(.bold))
-                            .foregroundColor(.indigo)
+                        RollingNumber(value: store.card?.mainBalance ?? 0, unit: "元",
+                                      tint: .indigo, fontSize: 22)
                     }
                 }
             }
@@ -203,7 +204,7 @@ struct CampusRechargeView: View {
                 .padding(.leading, 2)
 
             if target == .electricity {
-                // 电费只有余额支付：从校园卡扣，要支付密码
+                // 电费：余额支付（需要 6 位密码）或 支付宝/微信（跳外部收银台，不需要密码）
                 GlassCard(cornerRadius: 14, padding: 13) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
@@ -219,19 +220,51 @@ struct CampusRechargeView: View {
                                     .font(.caption2).foregroundColor(.secondary)
                             }
                             Spacer()
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundColor(.indigo)
+                            Image(systemName: payMethod == "balance" ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(payMethod == "balance" ? .indigo : .secondary.opacity(0.4))
                         }
-                        Divider().opacity(0.4)
-                        HStack(spacing: 6) {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 10))
-                                .foregroundColor(.secondary)
-                            Text("一卡通支付密码 · 仅用于本次支付，不会保存")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
+                        .contentShape(Rectangle())
+                        .onTapGesture { payMethod = "balance" }
+
+                        // 第三方支付渠道（支付宝 / 微信）
+                        ForEach(elecPayMethods, id: \.code) { m in
+                            if m.code != "balance" {
+                                Divider().opacity(0.4)
+                                HStack(spacing: 10) {
+                                    Image(systemName: m.name.contains("支付宝")
+                                          ? "a.circle.fill" : "message.fill")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(m.name.contains("支付宝")
+                                                         ? Color(red: 0.09, green: 0.47, blue: 1.0)
+                                                         : Color(red: 0.03, green: 0.76, blue: 0.38))
+                                        .frame(width: 30, height: 30)
+                                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color.secondary.opacity(0.10)))
+                                    Text(m.name).font(.subheadline)
+                                    Spacer()
+                                    Image(systemName: payMethod == m.code
+                                          ? "checkmark.circle.fill" : "circle")
+                                        .foregroundColor(payMethod == m.code ? .indigo : .secondary.opacity(0.4))
+                                }
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                                .onTapGesture { payMethod = m.code }
+                            }
                         }
-                        payPwdField
+
+                        // 只有余额支付才要密码
+                        if payMethod == "balance" {
+                            Divider().opacity(0.4)
+                            HStack(spacing: 6) {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                                Text("一卡通支付密码 · 仅用于本次支付，不会保存")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            payPwdField
+                        }
                     }
                 }
             } else {
@@ -270,9 +303,15 @@ struct CampusRechargeView: View {
         }
     }
 
+    /// 电费的支付渠道：余额支付 + 服务端给的支付宝/微信
+    private var elecPayMethods: [(code: String, name: String)] {
+        var list: [(code: String, name: String)] = [("balance", "余额支付")]
+        list.append(contentsOf: store.electricity?.payMethods ?? [])
+        return list
+    }
+
     /// 6 位密码格：点一下聚焦到隐藏输入框
-    private var payPwdField: some View {
-        ZStack {
+    private var payPwdField: some View {        ZStack {
             // 真正接收输入的透明字段
             TextField("", text: $payPwd)
                 .keyboardType(.numberPad)
@@ -331,12 +370,18 @@ struct CampusRechargeView: View {
     }
 
     private var confirmButton: some View {
-        let enabled = amount > 0 && !busy &&
-            (target == .card || payPwd.count == 6)
+        // 余额支付需要 6 位密码；支付宝/微信不需要密码直接下一步
+        let needsPwd = target == .electricity ? (payMethod == "balance") : false
+        let enabled = amount > 0 && !busy && (!needsPwd || payPwd.count == 6)
+        let payName: String = {
+            if target == .card { return "支付宝/微信支付" }
+            if payMethod == "balance" { return "余额支付" }
+            return elecPayMethods.first { $0.code == payMethod }?.name ?? "第三方支付"
+        }()
         return Button(action: submit) {
             HStack(spacing: 8) {
                 if busy { ProgressView().tint(.white).scaleEffect(0.85) }
-                Text(busy ? "提交中…" : String(format: "下一步 · ¥%.2f", amount))
+                Text(busy ? "提交中…" : String(format: "下一步 · ¥%.2f · %@", amount, payName))
                     .fontWeight(.semibold)
             }
             .frame(maxWidth: .infinity)

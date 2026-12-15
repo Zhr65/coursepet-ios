@@ -888,6 +888,27 @@ class DataManager: ObservableObject {
         Self.onParcelsChanged?()
     }
 
+    /// 已取件的快递 24 小时后自动清理。
+    ///
+    /// 需求：取件后各购物平台都会同步显示"已取件"，CoursePet 也应该跟上，
+    /// 而且不用用户手动删。保留 24 小时是为了给用户一个"忘了取/取错了"的回退窗口。
+    /// 调用时机：App 启动 + 每次 parcels 变更 + 前后台切换。
+    @discardableResult
+    func cleanupPickedParcels(olderThan hours: Double = 24) -> Int {
+        let cutoff = Date().addingTimeInterval(-hours * 3600)
+        let keep = parcels.filter { parcel in
+            // 未取件的永远保留；已取件且超过保留期的才删
+            guard let picked = parcel.pickedAt else { return true }
+            return picked > cutoff
+        }
+        guard keep.count != parcels.count else { return 0 }
+        let removed = parcels.count - keep.count
+        parcels = keep
+        persistList(parcels, "parcels.json")
+        Self.onParcelsChanged?()
+        return removed
+    }
+
     /// 删除一个快递
     func deleteParcel(id: String) {
         parcels.removeAll { $0.id == id }

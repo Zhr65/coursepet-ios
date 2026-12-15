@@ -197,20 +197,8 @@ struct SettingsView: View {
                             .pickerStyle(.menu)
                             .labelsHidden()
                         }
-                        NavigationLink {
-                            SemesterDatePickerView(onSaved: { dataManager.savePublishedState() })
-                        } label: {
-                            HStack {
-                                rowLabel(icon: "calendar.badge.clock", tint: .blue, title: "学期开始日期")
-                                Spacer()
-                                Text(dataManager.semesterStartDate.isEmpty ? "未设置" : dataManager.semesterStartDate)
-                                    .foregroundColor(.secondary)
-                                    .font(.subheadline)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
+                        // 学期开始日期：现在由教务课表自动识别（calendar.classesStartOn），
+                        // 不需要手动设置 → 移除入口。
                         // 多课程表管理（2026-10-13 起：不同学期用不同课表）
                         NavigationLink {
                             TimetableManagerView()
@@ -353,18 +341,28 @@ struct SettingsView: View {
                                 Text("通知与播报选项")
                             }
                         }
-                        Toggle(isOn: locationReminderBinding) {
+                        // 位置相关功能：定位围栏在 iOS 15+ 需要持续后台定位，
+                        // App Store 审核常因此被拒；实际体验也不稳（后台被杀即失效）。
+                        // 标为"待开发"，等有更稳的方案再做。
+                        Toggle(isOn: .constant(false)) {
                             rowLabel(icon: "mappin.and.ellipse", tint: .green, title: "走近教学楼报下节课")
                         }
-                        if locationReminder.enabled && locationReminder.places.isEmpty {
-                            Text("还没有提醒点：点下方按钮，站在教学楼/宿舍门口把当前位置存下来")
-                                .font(.caption)
+                        .disabled(true)
+                        .opacity(0.55)
+                        HStack(spacing: 6) {
+                            Text("待开发")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.orange.opacity(0.14)))
+                            Text("走近教学楼报下节课")
+                                .font(.caption2)
                                 .foregroundColor(.secondary)
-                                .padding(.leading, 38)
+                            Spacer()
                         }
-                        ForEach(locationReminder.places) { place in
-                            placeRow(place)
-                        }
+                        .padding(.leading, 38)
+
                         Button {
                             newPlaceName = ""
                             showAddPlaceAlert = true
@@ -373,8 +371,17 @@ struct SettingsView: View {
                                 SettingIcon(color: .orange, systemImage: "location.viewfinder")
                                 Text("把当前位置添加为提醒点")
                                     .foregroundColor(.primary)
+                                Spacer()
+                                Text("待开发")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.orange)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.orange.opacity(0.14)))
                             }
                         }
+                        .disabled(true)
+                        .opacity(0.55)
                         if let addError {
                             Text(addError)
                                 .font(.caption)

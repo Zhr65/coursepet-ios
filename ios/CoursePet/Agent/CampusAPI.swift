@@ -301,6 +301,18 @@ actor CampusAPI {
         if let opts = d["amountOptions"] as? [[String: Any]] {
             e.amountOptions = opts.compactMap { Self.doubleValue($0["amount"]) }
         }
+        // 电费充值也支持第三方支付（服务端返回 payMethods：01=支付宝 02=微信）。
+        // 只有余额支付时才需要 6 位一卡通密码；走支付宝/微信不需要密码。
+        if let methods = d["payMethods"] as? [[String: Any]] {
+            e.payMethods = methods.compactMap { m -> (code: String, name: String)? in
+                guard let code = m["code"] as? String, let name = m["name"] as? String else { return nil }
+                return (code, name)
+            }
+        }
+        if e.payMethods.isEmpty {
+            // 服务端没给就兜底两个常见渠道（与校园卡一致）
+            e.payMethods = [("01", "支付宝"), ("02", "微信支付")]
+        }
         return e
     }
 

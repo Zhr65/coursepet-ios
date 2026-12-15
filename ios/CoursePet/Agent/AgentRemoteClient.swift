@@ -833,6 +833,38 @@ enum AgentRemoteClient {
         tokenFingerprint = nil
     }
 
+    // MARK: 教材比价（AI 联网搜价）
+
+    /// 搜某本书在各大购物平台的价格。
+    /// 服务器用 Tavily 搜索并按平台域名归类，端侧拿到结构化列表后渲染 + 跳转。
+    static func fetchTextbookPrices(baseURL: String, username: String,
+                                    password: String, query: String) async throws -> [String: Any] {
+        let token = try await ensureToken(baseURL: baseURL, username: username,
+                                          password: password)
+        var comps = URLComponents(string: trimmedBase(baseURL) + "/campus/textbook/prices")
+        comps?.queryItems = [URLQueryItem(name: "q", value: query)]
+        guard let url = comps?.url else {
+            throw NSError(domain: "CoursePet", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "URL 构造失败"])
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 40
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw NSError(domain: "CoursePet", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "服务器无响应"])
+        }
+        guard http.statusCode == 200 else {
+            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["detail"] as? String
+                ?? "HTTP \(http.statusCode)"
+            throw NSError(domain: "CoursePet", code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: "搜价失败：\(msg)"])
+        }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
     // MARK: 通用 POST
     private static func post(baseURL: String, path: String, token: String?,
                              body: [String: Any]?) async throws -> (Data, URLResponse) {

@@ -1,15 +1,12 @@
 // MARK: - 校园扫码流程页
 //
-// 扫完码之后去哪里。三条流程的成熟度不同，这里如实反映：
+// 扫完码之后去哪里。2026-12-15 起改成**真正执行**：扫到 U净 洗衣码就直接查设备，
+// 扫到趣智洗浴码就查该设备与账户状态，不再只显示"下一步说明"。
 //
-//   洗衣（U净）：接口清单完整（/controlBox/devices/scan → startWash → closeOrder），
-//                接入就能用，但需要 U净 手机号账号（短信验证码登录）
-//   洗浴（趣智）：/order/makeOrder → start → stop → finish，同样需要手机号账号
-//   吹风（U净）：BLE 直连，需要逆向 hairdryer_ble_protocol 的指令格式 + 真机调试
-//
-// 现在这一页做的是：解析二维码、显示识别结果、把"下一步要什么"讲清楚，
-// 并按流程给出可执行的入口。真实下单调用等账号打通后接进来——
-// 不在没打通时假装能用，那只会让人站在洗衣机前干等。
+// 三条流程：
+//   洗浴（趣智）：/account/wallet/money 余额 + 正在使用的订单
+//   洗衣（U净）：devices/scanWasherCode → 设备信息 + app/washer/devices/program/info 套餐
+//   吹风（U净）：BLE 直连，需要逆向 hairdryer_ble_protocol —— 这里只做识别与说明
 import SwiftUI
 
 struct CampusFlowView: View {
@@ -17,6 +14,11 @@ struct CampusFlowView: View {
     let content: String
 
     @Environment(\.dismiss) private var dismiss
+    @State private var loading = false
+    @State private var errorText: String?
+    @State private var deviceInfo: [String: Any]?
+    @State private var programs: [[String: Any]] = []
+    @State private var balanceText: String?
 
     var body: some View {
         NavigationStack {
@@ -27,6 +29,21 @@ struct CampusFlowView: View {
                     VStack(spacing: 16) {
                         headerCard
                         parsedCard
+                        if loading {
+                            ProgressView("正在查询…").padding(.vertical, 20)
+                        }
+                        if let dev = deviceInfo {
+                            deviceCard(dev)
+                        }
+                        if !programs.isEmpty {
+                            programsCard
+                        }
+                        if let b = balanceText {
+                            balanceCard(b)
+                        }
+                        if let e = errorText {
+                            errorCard(e)
+                        }
                         nextStepCard
                         Spacer(minLength: 20)
                     }
@@ -44,6 +61,7 @@ struct CampusFlowView: View {
                     }
                 }
             }
+            .task { await run() }
         }
     }
 
@@ -112,6 +130,92 @@ struct CampusFlowView: View {
         }
     }
 
+    // MARK: 设备信息
+
+    private func deviceCard(_ dev: [String: Any]) -> some View {
+        GlassCard(cornerRadius: 16, padding: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: "washer.fill").foregroundColor(.cyan)
+                    Text("设备状态").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+                    Spacer()
+                    if let enabled = dev["createOrderEnabled"] as? Bool {
+                        Text(enabled ? "可下单" : "不可下单")
+                            .font(.caption2.weight(.bold))
+                            .foregroundColor(enabled ? .green : .orange)
+                    }
+                }
+                if let reason = dev["reason"] as? String, !reason.isEmpty {
+                    Text(reason).font(.caption2).foregroundColor(.secondary)
+                }
+                if let id = dev["deviceId"] as? String {
+                    row("设备 ID", id)
+                }
+                if let t = dev["deviceTypeId"] as? Int {
+                    row("类型", t == 1 ? "洗衣机" : (t == 2 ? "烘干机" : "设备 \(t)"))
+                }
+            }
+        }
+    }
+
+    private func row(_ k: String, _ v: String) -> some View {
+        HStack {
+            Text(k).font(.caption2).foregroundColor(.secondary)
+            Spacer()
+            Text(v).font(.caption.weight(.medium)).foregroundColor(.primary).lineLimit(1)
+        }
+    }
+
+    // MARK: 洗衣套餐
+
+    private var programsCard: some View {
+        GlassCard(cornerRadius: 16, padding: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("可选套餐").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+                ForEach(programs, id: \.self) { p in
+                    let name = (p["name"] as? String) ?? (p["modelName"] as? String) ?? "套餐"
+                    let price = (p["price"] as? Double) ?? (p["amount"] as? Double) ?? 0
+                    HStack {
+                        Text(name).font(.caption)
+                        Spacer()
+                        if price > 0 {
+                            Text(String(format: "¥%.2f", price))
+                                .font(.caption.weight(.bold)).foregroundColor(.indigo)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    if p != programs.last {
+                        Divider().opacity(0.3)
+                    }
+                }
+            }
+        }
+    }
+
+    private func balanceCard(_ b: String) -> some View {
+        GlassCard(cornerRadius: 16, padding: 14) {
+            HStack {
+                Image(systemName: "yuan.sign.circle.fill").foregroundColor(.cyan)
+                Text("账户余额").font(.caption).foregroundColor(.secondary)
+                Spacer()
+                Text("\(b) 元").font(.subheadline.weight(.bold)).foregroundColor(.indigo)
+            }
+        }
+    }
+
+    private func errorCard(_ e: String) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption).foregroundColor(.orange)
+            Text(e).font(.caption).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(Color.orange.opacity(0.10)))
+    }
+
     // MARK: 下一步
 
     private var nextStepCard: some View {
@@ -125,11 +229,11 @@ struct CampusFlowView: View {
                 case .shower:
                     step("qrcode.viewfinder",
                          "已识别趣智洗浴设备",
-                         "开始洗浴需要先登录趣智账号（手机号 + 短信验证码，一次性）")
+                         "登录趣智账号后可查余额与正在进行的洗浴（学校页 → 洗浴）")
                 case .washer:
                     step("washer.fill",
                          "已识别 U净 洗衣设备",
-                         "可查看该楼层洗衣机空闲状态，选空机下单启动")
+                         "登录 U净 账号后可查该机柜空机并下单（学校页 → 洗衣）")
                 case .hairdryer:
                     step("antenna.radiowaves.left.and.right",
                          "已识别 U净 吹风设备",
@@ -159,30 +263,85 @@ struct CampusFlowView: View {
         }
     }
 
+    // MARK: 执行
+
+    private func run() async {
+        switch flow {
+        case .washer:
+            await runWasher()
+        case .shower:
+            await runShower()
+        case .hairdryer:
+            break   // BLE，暂不自动执行
+        }
+    }
+
+    private func runWasher() async {
+        guard let acc = UJingStore.load() else {
+            errorText = "还没登录 U净 账号。到「学校 → 洗衣」用手机号 + 短信验证码登录，登录后回来再扫一次。"
+            return
+        }
+        loading = true
+        defer { loading = false }
+        do {
+            let r = try await UJingAPI.washerScan(token: acc.token, qrCode: content)
+            guard r.ok else {
+                errorText = r.message.isEmpty ? "U净 查询失败（code \(r.code)）" : r.message
+                return
+            }
+            guard let res = r.object?["result"] as? [String: Any] else {
+                errorText = "U净 返回里没有设备信息"
+                return
+            }
+            deviceInfo = res
+            if let deviceId = res["deviceId"] as? String {
+                let p = try await UJingAPI.washerPrograms(token: acc.token, deviceID: deviceId)
+                if p.ok {
+                    let arr = (p.object?["deviceWashModel"] as? [[String: Any]]) ?? []
+                    programs = arr
+                }
+            }
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func runShower() async {
+        guard let acc = await QzxyClient.shared.currentAccount(), acc.isValid else {
+            errorText = "还没登录趣智 账号。到「学校 → 洗浴」用手机号 + 短信验证码登录。"
+            return
+        }
+        loading = true
+        defer { loading = false }
+        do {
+            let wallet = try await QzxyClient.shared.balance()
+            balanceText = String(format: "%.2f", wallet.balance)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
     // MARK: 解析
 
     /// 从二维码内容里抠设备编号。
-    /// 见过的真实格式（新理 Lite 从 APK 提取）：
-    ///   吹风：`type=Ujing&uuid=<36位>` 或 `uuid=<36位>&type=Ujing`
-    /// 其它形态先原样返回整串（至少让用户能复制），后续按真实码补齐规则。
+    /// 见过的真实格式：
+    ///   吹风：`type=Ujing&uuid=<36位>`
+    ///   U净洗衣：`https://phoenix.ujing.online/...` 或裸设备号
     static func extractDeviceID(_ content: String) -> String? {
         let s = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
-        // uuid=
         if let r = s.range(of: "uuid=") {
             let tail = s[r.upperBound...]
             let id = tail.prefix { $0 != "&" && !$0.isWhitespace }
             if !id.isEmpty { return String(id) }
         }
-        // deviceNo= / deviceId= / devNo=
-        for key in ["deviceNo=", "deviceId=", "devNo=", "equipmentNo="] {
+        for key in ["deviceNo=", "deviceId=", "devNo=", "equipmentNo=", "qrCode="] {
             if let r = s.range(of: key) {
                 let tail = s[r.upperBound...]
                 let id = tail.prefix { $0 != "&" && !$0.isWhitespace }
                 if !id.isEmpty { return String(id) }
             }
         }
-        // 纯编号（无参数结构、长度合理）
         if !s.contains("=") && !s.contains("/") && s.count >= 4 && s.count <= 40 {
             return s
         }

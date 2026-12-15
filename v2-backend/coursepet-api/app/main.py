@@ -31,6 +31,7 @@ from .config import settings
 from .database import Base, engine, get_db
 from .invites import consume_invite, new_invite_code
 from .ratelimit import check_rate_limit
+from .textbook_price import compare_book_prices
 from .models import AgentTask, AgentTaskResult, Course, CourseDoc, DailyBrief, DailyDiscover, EvalRun, InviteCode, LedgerEntry, MemoryEntry, Parcel, PetTask, PetTaskResult, PlatformAccount, ProactiveBrief, SyncedAssignment, User
 from .agent.memory_crypto import decrypt_memory, encrypt_memory
 from .notifications import push_bark
@@ -945,6 +946,15 @@ def mark_tasks_read(body: TaskReadIn, user: User = Depends(get_current_user),
                 marked += 1
         db.commit()
     return {"ok": True, "marked": marked}
+
+
+# ── 教材比价（AI 联网搜价）──────────────────────────────
+@app.get("/campus/textbook/prices")
+async def textbook_prices(q: str = Query(..., min_length=1, max_length=80),
+                          user: User = Depends(get_current_user),
+                          db: Session = Depends(get_db)) -> dict:
+    """搜某本书在各大购物平台的价格，返回结构化列表 + 最低价平台。"""
+    return await compare_book_prices(q)
 
 
 @app.delete("/agent/tasks/{task_id}")

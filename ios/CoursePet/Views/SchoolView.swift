@@ -21,6 +21,7 @@ struct SchoolView: View {
     @State private var showPayCode = false
     @State private var showExams = false
     @State private var showShower = false
+    @State private var showWasher = false
     @State private var showTextbooks = false
     @State private var rechargeTarget: RechargeTarget = .electricity
     @State private var appeared = false
@@ -71,6 +72,7 @@ struct SchoolView: View {
             }
             .sheet(isPresented: $showExams) { CampusExamListSheet() }
             .sheet(isPresented: $showShower) { ShowerPanelView() }
+            .sheet(isPresented: $showWasher) { WasherPanelView() }
             .sheet(isPresented: $showTextbooks) { TextbookStockView() }
         }
         .task {
@@ -79,6 +81,12 @@ struct SchoolView: View {
             withAnimation(.linear(duration: 14).repeatForever(autoreverses: false)) {
                 ringRotation = 360
             }
+        }
+        // 电量实时刷新：停留在学校页时每 30 秒拉一次电费，
+        // 用掉一度电数字会自己往下跳，不用退出重进。
+        .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
+            guard store.isLoggedIn, !store.refreshing else { return }
+            Task { await store.refreshElectricity() }
         }
         // 每次切到学校页（tab 选中触发）都静默刷新一次电量——数据变了数字会滚动/高亮
         .onReceive(NotificationCenter.default.publisher(for: .coursepetSchoolTabAppeared)) { _ in
@@ -461,8 +469,8 @@ struct SchoolView: View {
                     haptic(); showShower = true
                 }
                 lifeCard(icon: "washer.fill", tint: .blue, title: "洗衣",
-                         subtitle: "U净 · 查空机", index: 5) {
-                    haptic(); CampusQRRouter.shared.begin(target: .washer)
+                         subtitle: "U净 · 余额与空机", index: 5) {
+                    haptic(); showWasher = true
                 }
             }
 

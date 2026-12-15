@@ -100,8 +100,8 @@ final class CampusQRRouter: ObservableObject {
     /// 按二维码内容推断流程。
     /// 依据是新理 Lite 里的真实码格式（从 APK 提取）：
     ///   吹风：type=Ujing&uuid=<36 位>
-    ///   洗衣：U净 的洗衣机编号（纯数字或带前缀）
-    ///   洗浴：趣智的设备编号
+    ///   洗衣：U净 的洗衣机二维码（phoenix.ujing.online / washer / laundry / scanWasherCode）
+    ///   洗浴：趣智的设备编号（v3-api.china-qzxy.cn / qzxy / shower）
     /// 判断顺序按"特征最独特优先"，避免互相误判。
     nonisolated static func inferFlow(from content: String) -> CampusFlow? {
         let s = content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -112,13 +112,15 @@ final class CampusQRRouter: ObservableObject {
         if lower.contains("type=ujing") || (lower.contains("ujing") && lower.contains("uuid")) {
             return .hairdryer
         }
+        // U净 洗衣：先判 ujing（域名/路径特征比"qzxy"更独特）
+        if lower.contains("ujing.online") || lower.contains("phoenix.ujing")
+            || lower.contains("scanwashercode") || lower.contains("washer")
+            || lower.contains("laundry") || lower.contains("deviceno=") {
+            return .washer
+        }
         // 趣智：域名或参数特征
         if lower.contains("china-qzxy") || lower.contains("qzxy") || lower.contains("shower") {
             return .shower
-        }
-        // U净 洗衣：域名特征
-        if lower.contains("ujing.online") || lower.contains("washer") || lower.contains("laundry") {
-            return .washer
         }
         // 纯设备编号：无法区分时交给调用方处理（进通用流程）
         return nil

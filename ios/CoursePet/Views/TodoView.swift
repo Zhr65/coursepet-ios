@@ -37,7 +37,23 @@ struct AddHomeworkView: View {
 
     /// 课程选项：第 0 项固定为「不关联」，其后是课程列表里的课程名
     private var courseOptions: [String] {
-        ["不关联"] + dataManager.courses.map { $0.name }
+        ["不关联"] + currentTermCourseNames
+    }
+
+    /// 只列**当前学期**的课程（含重修课）。
+    ///
+    /// 为什么按学期过滤：多课程表功能存在时，dataManager.courses 只是当前激活表，
+    /// 但用户可能还留着往期课程；作业关联到上学期/下学期的课没有意义。
+    /// 这里取当前激活课表（含其 startDate 决定学期范围）的课程。
+    private var currentTermCourseNames: [String] {
+        var names: [String] = []
+        var seen = Set<String>()
+        for c in dataManager.courses {
+            if seen.contains(c.name) { continue }
+            seen.insert(c.name)
+            names.append(c.name)
+        }
+        return names
     }
 
     var body: some View {
@@ -45,9 +61,34 @@ struct AddHomeworkView: View {
             Form {
                 Section("📝 作业信息") {
                     TextField("作业标题（必填）", text: $title)
-                    Picker("关联课程", selection: $courseIndex) {
-                        ForEach(courseOptions.indices, id: \.self) { index in
-                            Text(courseOptions[index]).tag(index)
+                    // 关联课程：改用 Menu（而不是 Form 里的 Picker）。
+                    // Form 里的 Picker 在 iOS 16 上是 navigationLink 样式，
+                    // 在 Form 里点开要滑动才能选，滑到一半会被 Form 抢走手势弹回——
+                    // 这就是用户反馈的"点关联往下滑滑不下去，一滑就弹回去"。
+                    // Menu 是纯弹出列表，不会有这个问题。
+                    HStack {
+                        Text("关联课程")
+                        Spacer()
+                        Menu {
+                            ForEach(courseOptions.indices, id: \.self) { index in
+                                Button {
+                                    courseIndex = index
+                                } label: {
+                                    if courseIndex == index {
+                                        Label(courseOptions[index], systemImage: "checkmark")
+                                    } else {
+                                        Text(courseOptions[index])
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(courseIndex == 0 ? "不关联" : courseOptions[courseIndex])
+                                    .foregroundColor(courseIndex == 0 ? .secondary : .primary)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                            }
                         }
                     }
                 }
@@ -86,6 +127,7 @@ struct AddHomeworkView: View {
                     Button("取消") { dismiss() }
                 }
             }
+            .dismissKeyboardOnTap()
         }
     }
 

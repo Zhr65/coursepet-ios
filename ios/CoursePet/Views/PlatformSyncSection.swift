@@ -20,81 +20,88 @@ struct PlatformSyncSection: View {
     var body: some View {
         // 用 VStack 而不是 Section：现在挂在「生活」页的 ScrollView 作业列表里，
         // Section 只在 Form/List 里有样式，在 ScrollView 里不起作用。
-        VStack(alignment: .leading, spacing: 0) {
-            // 默认收起：作业页只留一行低调入口，点开才显示绑定/解绑/刷新
-            DisclosureGroup(isExpanded: $platformExpanded) {
-                // 学习通
-                if let cx = platformAccounts.first(where: { $0.platform == "chaoxing" }) {
-                    boundRow(platform: "学习通", account: cx)
-                    Button(role: .destructive) {
-                        showUnbindConfirm = true
-                    } label: {
-                        Label("解绑学习通", systemImage: "minus.circle")
-                    }
-                    .disabled(platformBusy)
-                    .alert("解绑学习通？", isPresented: $showUnbindConfirm) {
-                        Button("解绑", role: .destructive) { unbindChaoxing() }
-                        Button("取消", role: .cancel) { }
-                    } message: {
-                        Text("同步来的学习通作业会一并删除，手动添加的作业不受影响。")
-                    }
-                } else {
-                    Button {
-                        showCxQrSheet = true
-                    } label: {
-                        Label("扫码绑定学习通", systemImage: "qrcode")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .disabled(platformBusy)
-                }
-                // 智慧树
-                if let zhs = platformAccounts.first(where: { $0.platform == "zhihuishu" }) {
-                    boundRow(platform: "智慧树", account: zhs)
-                    Button(role: .destructive) {
-                        showZhsUnbindConfirm = true
-                    } label: {
-                        Label("解绑智慧树", systemImage: "minus.circle")
-                    }
-                    .disabled(platformBusy)
-                    .alert("解绑智慧树？", isPresented: $showZhsUnbindConfirm) {
-                        Button("解绑", role: .destructive) { unbindZhihuishu() }
-                        Button("取消", role: .cancel) { }
-                    } message: {
-                        Text("同步来的智慧树作业会一并删除，手动添加的作业不受影响。")
-                    }
-                } else {
-                    Button {
-                        showZhsQrSheet = true
-                    } label: {
-                        Label("扫码绑定智慧树", systemImage: "qrcode")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .disabled(platformBusy)
-                }
-                if let tip = platformTip {
-                    Text(tip)
+        VStack(alignment: .leading, spacing: 12) {
+            // 绑定入口直接平铺显示（不再藏在 DisclosureGroup 里）——
+            // 用户反馈"智慧树无法进行绑定"：入口藏在折叠组里看不到，等于没有入口。
+            HStack(spacing: 10) {
+                Image(systemName: "link.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.indigo)
+                Text("课程平台绑定")
+                    .font(.subheadline.weight(.medium))
+                Spacer()
+                if boundCount > 0 {
+                    Text("已绑定 \(boundCount) 个")
                         .font(.caption)
-                        .foregroundColor(tip.contains("失败") ? .red : .secondary)
-                }
-                Button {
-                    refreshAssignmentsNow()
-                } label: {
-                    Label("立即刷新作业", systemImage: "arrow.clockwise")
-                }
-                .disabled(platformBusy || platformAccounts.isEmpty)
-            } label: {
-                HStack {
-                    Label("课程平台绑定", systemImage: "qrcode")
-                    Spacer()
-                    if boundCount > 0 {
-                        Text("已绑定 \(boundCount) 个").font(.caption).foregroundColor(.secondary)
-                    }
+                        .foregroundColor(.secondary)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(GlassSurface(cornerRadius: 14, cheap: true))
+
+            // 学习通
+            if let cx = platformAccounts.first(where: { $0.platform == "chaoxing" }) {
+                boundRow(platform: "学习通", account: cx)
+                Button(role: .destructive) {
+                    showUnbindConfirm = true
+                } label: {
+                    Label("解绑学习通", systemImage: "minus.circle")
+                }
+                .disabled(platformBusy)
+                .alert("解绑学习通？", isPresented: $showUnbindConfirm) {
+                    Button("解绑", role: .destructive) { unbindChaoxing() }
+                    Button("取消", role: .cancel) { }
+                } message: {
+                    Text("同步来的学习通作业会一并删除，手动添加的作业不受影响。")
+                }
+            } else {
+                Button {
+                    showCxQrSheet = true
+                } label: {
+                    Label("扫码绑定学习通", systemImage: "qrcode")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(platformBusy)
+            }
+
+            // 智慧树
+            if let zhs = platformAccounts.first(where: { $0.platform == "zhihuishu" }) {
+                boundRow(platform: "智慧树", account: zhs)
+                Button(role: .destructive) {
+                    showZhsUnbindConfirm = true
+                } label: {
+                    Label("解绑智慧树", systemImage: "minus.circle")
+                }
+                .disabled(platformBusy)
+                .alert("解绑智慧树？", isPresented: $showZhsUnbindConfirm) {
+                    Button("解绑", role: .destructive) { unbindZhihuishu() }
+                    Button("取消", role: .cancel) { }
+                } message: {
+                    Text("同步来的智慧树作业会一并删除，手动添加的作业不受影响。")
+                }
+            } else {
+                Button {
+                    showZhsQrSheet = true
+                } label: {
+                    Label("扫码绑定智慧树", systemImage: "qrcode")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(platformBusy)
+            }
+
+            if let tip = platformTip {
+                Text(tip)
+                    .font(.caption)
+                    .foregroundColor(tip.contains("失败") ? .red : .secondary)
+            }
+            Button {
+                refreshAssignmentsNow()
+            } label: {
+                Label("立即刷新作业", systemImage: "arrow.clockwise")
+            }
+            .disabled(platformBusy || platformAccounts.isEmpty)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(GlassSurface(cornerRadius: 14, cheap: true))
         .onAppear {
             let server = AgentConfigStore.loadServerConfig()
             if server.isConfigured {

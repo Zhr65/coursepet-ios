@@ -7,6 +7,13 @@ import SwiftUI
 struct TextbookStockView: View {
     @ObservedObject private var store = CampusStore.shared
     @Environment(\.dismiss) private var dismiss
+    @State private var priceTarget: PriceTarget?   // 要比价的书名
+
+    /// sheet(item:) 需要 Identifiable
+    private struct PriceTarget: Identifiable {
+        let id = UUID()
+        let name: String
+    }
 
     var body: some View {
         NavigationStack {
@@ -51,6 +58,9 @@ struct TextbookStockView: View {
             }
             .task {
                 store.loadTextbooksAndStock()
+            }
+            .sheet(item: $priceTarget) { target in
+                TextbookPriceSheet(bookName: target.name)
             }
         }
     }
@@ -103,6 +113,25 @@ struct TextbookStockView: View {
                             .lineLimit(1)
                     }
                 }
+                // AI 比价：搜各大购物平台价格，点平台直接跳对应 App
+                Button {
+                    priceTarget = PriceTarget(name: tb.bookName)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass.circle.fill")
+                            .font(.system(size: 10))
+                        Text("比价 · 各大平台最低价")
+                            .font(.caption2.weight(.medium))
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .foregroundColor(.indigo)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.indigo.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
             }
         }
     }
