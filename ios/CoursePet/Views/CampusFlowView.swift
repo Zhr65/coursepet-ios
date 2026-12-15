@@ -17,7 +17,7 @@ struct CampusFlowView: View {
     @State private var loading = false
     @State private var errorText: String?
     @State private var deviceInfo: [String: Any]?
-    @State private var programs: [[String: Any]] = []
+    @State private var programs: [WashProgram] = []
     @State private var balanceText: String?
 
     var body: some View {
@@ -168,23 +168,28 @@ struct CampusFlowView: View {
 
     // MARK: 洗衣套餐
 
+    /// 套餐条目（强类型：Dictionary 不是 Hashable，不能直接 ForEach(id: \.self)）
+    private struct WashProgram: Identifiable {
+        let id = UUID()
+        let name: String
+        let price: Double
+    }
+
     private var programsCard: some View {
         GlassCard(cornerRadius: 16, padding: 14) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("可选套餐").font(.caption.weight(.semibold)).foregroundColor(.secondary)
-                ForEach(programs, id: \.self) { p in
-                    let name = (p["name"] as? String) ?? (p["modelName"] as? String) ?? "套餐"
-                    let price = (p["price"] as? Double) ?? (p["amount"] as? Double) ?? 0
+                ForEach(programs) { p in
                     HStack {
-                        Text(name).font(.caption)
+                        Text(p.name).font(.caption)
                         Spacer()
-                        if price > 0 {
-                            Text(String(format: "¥%.2f", price))
+                        if p.price > 0 {
+                            Text(String(format: "¥%.2f", p.price))
                                 .font(.caption.weight(.bold)).foregroundColor(.indigo)
                         }
                     }
                     .padding(.vertical, 2)
-                    if p != programs.last {
+                    if p.id != programs.last?.id {
                         Divider().opacity(0.3)
                     }
                 }
@@ -298,7 +303,11 @@ struct CampusFlowView: View {
                 let p = try await UJingAPI.washerPrograms(token: acc.token, deviceID: deviceId)
                 if p.ok {
                     let arr = (p.object?["deviceWashModel"] as? [[String: Any]]) ?? []
-                    programs = arr
+                    programs = arr.map { raw in
+                        WashProgram(
+                            name: (raw["name"] as? String) ?? (raw["modelName"] as? String) ?? "套餐",
+                            price: (raw["price"] as? Double) ?? (raw["amount"] as? Double) ?? 0)
+                    }
                 }
             }
         } catch {
