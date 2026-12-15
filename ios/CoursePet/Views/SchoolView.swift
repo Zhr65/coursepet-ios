@@ -379,12 +379,25 @@ struct SchoolView: View {
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                smallAction("充值", icon: "plus") {
-                    haptic(); rechargeTarget = .electricity; showRecharge = true
+                HStack(spacing: 3) {
+                    Image(systemName: "plus.circle.fill").font(.system(size: 9))
+                    Text(priceLabel(elec)).font(.caption2)
                 }
+                .foregroundColor(.indigo.opacity(0.75))
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        // 整卡可点进充值页（旧的"充值"小按钮太难点，用户反馈）
+        .onTapGesture {
+            haptic(); rechargeTarget = .electricity; showRecharge = true
         }
         .enter(index: index, appeared: appeared)
+    }
+
+    private func priceLabel(_ elec: CampusElectricity?) -> String {
+        guard let e = elec else { return "点此充值" }
+        return String(format: "电价 ¥%.2f/度 · 点此充值", e.price)
     }
 
     private func assetCard<Actions: View>(

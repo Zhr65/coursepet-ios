@@ -478,6 +478,9 @@ struct ScheduleMainView: View {
                             weekGrid(forWeek: weekIndex)
                         }
                     }
+                    // sectionMode 切换时强制重建 TabView——否则 TabView 复用缓存的 page，
+                    // 要点进别的页再切回来才重绘（用户反馈的"切换显示要来回切一次才生效"）
+                    .id("grid-\(sectionMode)")
                     .tabViewStyle(.page(indexDisplayMode: .never))
                     .frame(maxWidth: .infinity)
                 }

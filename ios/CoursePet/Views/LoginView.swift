@@ -134,6 +134,7 @@ struct LoginView: View {
                     .background(.black.opacity(0.15))
             }
         }
+        .dismissKeyboardOnTap()
     }
 
     // MARK: - Actions

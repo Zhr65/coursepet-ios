@@ -721,32 +721,37 @@ actor CampusAPI {
     /// 图形验证码，-1（<5）就完全不查。fpVisitorId（设备指纹）留空也不拦。
     /// 实测阶梯：failN=-1/0/4 → 401 Invalid credentials；failN=5/9 → reCAPTCHA failed。
     func loginJiaoWu(username: String, password: String) async throws {
-        let s = jwURLSession()
+        // 完全对齐 Python 成功案例：**同一个 URLSession** 走完
+        // GET 登录页 → GET 公钥 → POST 表单（自动跟随 302 到 jw 主页），
+        // 且登录与 fetchClassrooms 复用同一个 jwSession（cookie 罐一致）。
+        // 之前手写 Cookie 头 + 多 session 混用会破坏会话 cookie，是"登录未成功"的根因。
+        let session = jwURLSession()
 
         // 1) 取登录页 + execution
         let loginURL = Self.casHost + "/cas/login?service=" + (Self.jwHost + "/").addingPercentEncoding(withAllowedCharacters: .alphanumerics).orEmpty
         guard let lu = URL(string: loginURL) else { throw CampusError.network("CAS 地址非法") }
         var req = URLRequest(url: lu)
         req.httpMethod = "GET"
-        let (pageData, _) = try await send(req, override: s)
+        req.setValue("text/html", forHTTPHeaderField: "Accept")
+        let (pageData, _) = try await session.data(for: req)
         guard let html = String(data: pageData, encoding: .utf8),
               let exec = Self.firstMatch(in: html, pattern: #"name="execution" value="([^"]+)""#) else {
             throw CampusError.decode("登录页取不到 execution")
         }
 
-        // 2) 取 RSA 公钥
+        // 2) 取 RSA 公钥（同一 session，cookie 自动带上）
         guard let pkURL = URL(string: Self.casHost + "/cas/jwt/publicKey") else {
             throw CampusError.network("公钥地址非法")
         }
         var pkReq = URLRequest(url: pkURL)
         pkReq.httpMethod = "GET"
-        let (pemData, _) = try await send(pkReq, override: s)
+        let (pemData, _) = try await session.data(for: pkReq)
         guard let pem = String(data: pemData, encoding: .utf8) else {
             throw CampusError.decode("公钥不是文本")
         }
         let wrappedPwd = try Self.rsaWrapPEM(pem, password)
 
-        // 3) 提交表单
+        // 3) 提交表单（同一 session，自动跟随重定向到 jw 主页）
         var form = URLComponents()
         form.queryItems = [
             .init(name: "username", value: username),
@@ -764,60 +769,30 @@ actor CampusAPI {
         postReq.httpMethod = "POST"
         postReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         postReq.setValue(lu.absoluteString, forHTTPHeaderField: "Referer")
-        // 显式带上 CAS 的 SESSION cookie——URLSession 在自定义 NoRedirect session 下
-        // 有时不把 GET 阶段写入共享 CookieStorage 的 cookie 发出去，导致 CAS 认为
-        // 没有会话、返回重新登录的 <script> 页面（表现为“登录未成功”）。
-        let casCookie = Self.cookieHeader(for: Self.casHost)
-        if !casCookie.isEmpty {
-            postReq.setValue(casCookie, forHTTPHeaderField: "Cookie")
-        }
+        postReq.setValue("text/html", forHTTPHeaderField: "Accept")
         postReq.httpBody = (form.percentEncodedQuery ?? "").data(using: .utf8)
 
-        // 让 URLSession **自动跟随重定向**（Python 成功案例就是这么做的）。
-        // 关键教训（2026-12-15）：之前为拿 ticket 用 NoRedirectDelegate 拦掉 302，
-        // 结果 ticket 回跳没被真正访问 → jw 域 JSESSIONID 没建立 → 空教室页只有
-        // 163 字节的登录提示 → 一直报"会话失效/登录未成功"。
-        // 正确做法：自动跟随 CAS → jw?ticket=... → jw 主页，cookie 自然落到共享罐子。
-        let autoSession = URLSession(configuration: {
-            let c = URLSessionConfiguration.default
-            c.httpCookieStorage = HTTPCookieStorage.shared
-            c.httpShouldSetCookies = true
-            c.timeoutIntervalForRequest = 30
-            return c
-        }())
-
-        let (bodyData, resp) = try await autoSession.data(for: postReq)
+        let (bodyData, resp) = try await session.data(for: postReq)
         guard let http = resp as? HTTPURLResponse else {
             throw CampusError.network("登录无响应")
         }
-        if http.statusCode == 401 {
-            throw CampusError.business(code: "bad_credentials", message: "学号或密码错误")
-        }
-
-        // 判定登录成功：最终 URL 落到 jw 域（自动跟随后），或 body 里有 jw 主页特征。
         let finalURL = http.url?.absoluteString ?? ""
         let bodyText = String(data: bodyData, encoding: .utf8) ?? ""
-        let reachedJW = finalURL.contains(Self.jwHost) && finalURL.contains("ticket=")
-            || bodyText.contains("xsMain") || bodyText.contains("jsxsd")
-            || (finalURL.contains(Self.jwHost) && !finalURL.contains("/cas/login"))
+
+        // 判定：最终 URL 落到 jw 域（自动跟随成功），或 body 含 jw 主页特征
+        let reachedJW = finalURL.contains("jw.xjit.edu.cn") && !finalURL.contains("/cas/login")
+            || bodyText.contains("xsMain") || bodyText.contains("jsxsd/framework")
         guard reachedJW else {
-            // CAS 没跳到教务：返回体里若有错误文案就带上，方便诊断
+            // 带上诊断信息：最终 URL + 错误文案，方便下次定位
+            var detail = ""
+            if let m = Self.firstMatch(in: bodyText, pattern: #"errors\s*=\s*\["([^"]{0,60})""#) {
+                detail = m
+            }
+            let hint = detail.isEmpty ? String(bodyText.prefix(60)) : detail
             throw CampusError.business(code: "login_failed",
-                                       message: "登录未成功（可能需要双因子验证或账号未激活）")
+                                       message: "教务登录未成功（\(hint)；跳转=\(finalURL.suffix(40))）")
         }
-        await logCampus(.info, "jw", "CAS 登录", "成功，session 已建立")
-    }
-
-    // MARK: - Cookie 辅助（CAS → 教务跨会话传 cookie）
-
-    /// 取某域名当前 CookieStorage 中的 cookie 串
-    static func cookieHeader(for host: String) -> String {
-        let all = HTTPCookieStorage.shared.cookies ?? []
-        let matched = all.filter { c in
-            let d = c.domain.hasPrefix(".") ? String(c.domain.dropFirst()) : c.domain
-            return host.hasSuffix(d)
-        }
-        return matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        await logCampus(.info, "jw", "CAS 登录", "成功 session=\(finalURL.suffix(30))")
     }
 
     /// 查某天各教室的空闲情况。
