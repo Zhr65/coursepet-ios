@@ -764,6 +764,13 @@ actor CampusAPI {
         postReq.httpMethod = "POST"
         postReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         postReq.setValue(lu.absoluteString, forHTTPHeaderField: "Referer")
+        // 显式带上 CAS 的 SESSION cookie——URLSession 在自定义 NoRedirect session 下
+        // 有时不把 GET 阶段写入共享 CookieStorage 的 cookie 发出去，导致 CAS 认为
+        // 没有会话、返回重新登录的 <script> 页面（表现为“登录未成功”）。
+        let casCookie = Self.cookieHeader(for: Self.casHost)
+        if !casCookie.isEmpty {
+            postReq.setValue(casCookie, forHTTPHeaderField: "Cookie")
+        }
         postReq.httpBody = (form.percentEncodedQuery ?? "").data(using: .utf8)
 
         // 不让 URLSession 自动跟随 302 —— ticket 在 Location 头里，跟丢了就没了
@@ -808,6 +815,18 @@ actor CampusAPI {
         var ticketReq = URLRequest(url: jwURL)
         ticketReq.httpMethod = "GET"
         _ = try await send(ticketReq, override: s)
+    }
+
+    // MARK: - Cookie 辅助（CAS → 教务跨会话传 cookie）
+
+    /// 取某域名当前 CookieStorage 中的 cookie 串
+    static func cookieHeader(for host: String) -> String {
+        let all = HTTPCookieStorage.shared.cookies ?? []
+        let matched = all.filter { c in
+            let d = c.domain.hasPrefix(".") ? String(c.domain.dropFirst()) : c.domain
+            return host.hasSuffix(d)
+        }
+        return matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
     }
 
     /// 查某天各教室的空闲情况。

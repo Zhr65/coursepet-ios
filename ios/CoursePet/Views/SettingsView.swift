@@ -152,7 +152,7 @@ struct SettingsView: View {
 
                 // ── 核心（形象 / 动画速度 / 宠物名 / 学期日期 集中一组）──
                 sectionHeader("核心")
-                    VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 14) {
                         settingRow(icon: "pawprint.fill", tint: .pink, title: "宠物名字") {
                             TextField("起个名字", text: nameBinding)
                                 .multilineTextAlignment(.trailing)
@@ -186,12 +186,16 @@ struct SettingsView: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        Picker(selection: dmBinding(\.animSpeed)) {
-                            Text("慢").tag(AppSettings.AnimSpeed.slow)
-                            Text("中").tag(AppSettings.AnimSpeed.mid)
-                            Text("快").tag(AppSettings.AnimSpeed.fast)
-                        } label: {
+                        HStack {
                             rowLabel(icon: "hare.fill", tint: .orange, title: "动画速度")
+                            Spacer(minLength: 12)
+                            Picker("", selection: dmBinding(\.animSpeed)) {
+                                Text("慢").tag(AppSettings.AnimSpeed.slow)
+                                Text("中").tag(AppSettings.AnimSpeed.mid)
+                                Text("快").tag(AppSettings.AnimSpeed.fast)
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
                         }
                         NavigationLink {
                             SemesterDatePickerView(onSaved: { dataManager.savePublishedState() })
@@ -232,7 +236,7 @@ struct SettingsView: View {
                     // 仅管理员可见：其他用户装这个 App 也装得到（ipa 一样），
                     // 但不是管理员的 AccountStore.load().isAdmin == false，入口直接消失
                     if AuthStore.load()?.isAdmin == true {
-                        VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 14) {
                             Button {
                                 showInviteManager = true
                             } label: {
@@ -328,10 +332,10 @@ struct SettingsView: View {
                 }
 
                 sectionHeader("自动化")
-                    VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 14) {
                         // 通知与播报（默认折叠，点开才显示五个开关）
                         DisclosureGroup(isExpanded: $reminderOpen) {
-                            VStack(alignment: .leading, spacing: 0) {
+                            VStack(alignment: .leading, spacing: 14) {
                                 Toggle("上课提醒（提前 15 分钟）", isOn: reminderBinding)
                                 Toggle("DDL 轰炸（截止三连催）", isOn: ddlBombBinding)
                                 Toggle("事件提醒（新作业等变化宠物主动说）", isOn: eventNudgeBinding)
@@ -416,7 +420,7 @@ struct SettingsView: View {
                         Text("将把你的当前位置存为提醒点，走进该范围时提醒下一节课。")
                     }
                     // Siri 快捷指令放段尾（高级功能不抢主信息）
-                    VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 14) {
                         ShortcutsLink()
                         Text("支持对 Siri 说「今天有什么课」「记待办」「记一笔花销」，也可在快捷指令 App 里组合自动化")
                             .font(.caption2)
@@ -428,7 +432,7 @@ struct SettingsView: View {
                 // ── 灵动岛诊断（默认折叠；无 Mac 环境的远程排障面板）──
                 sectionHeader("诊断")
                     DisclosureGroup(isExpanded: $diagnosticOpen) {
-                        VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 14) {
                             let enabled = ActivityAuthorizationInfo().areActivitiesEnabled
                             Label(
                                 enabled ? "系统实时活动权限：已开启" : "系统实时活动权限：未开启（去 系统设置→CoursePet 打开）",
@@ -532,7 +536,7 @@ struct SettingsView: View {
 
                 // ── 外观 ──
                 sectionHeader("外观")
-                    VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 14) {
                         Toggle(isOn: dmBinding(\.darkMode)) {
                             rowLabel(icon: "moon.fill", tint: .indigo, title: "深色模式")
                         }
@@ -564,7 +568,7 @@ struct SettingsView: View {
 
                 // ── 校园账号 ──
                 sectionHeader("校园账号")
-                    VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 10) {
                             SettingIcon(color: campusStore.isLoggedIn ? .green : .gray,
                                         systemImage: "graduationcap.fill")
@@ -620,7 +624,7 @@ struct SettingsView: View {
 
                 // ── 数据 ──
                 sectionHeader("数据")
-                    VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 14) {
                         // 存储模式诊断：App Group 权限无效时数据走本地沙盒（仍持久，仅小组件不共享）
                         HStack(spacing: 10) {
                             SettingIcon(color: StorageLocation.usesAppGroup ? .green : .orange,
@@ -670,7 +674,7 @@ struct SettingsView: View {
 
                 // ── 危险操作（独立分组，与数据备份拉开距离）──
                 sectionHeader("危险操作")
-                    VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 14) {
                         Button(role: .destructive) {
                             showResetConfirm = true
                         } label: {

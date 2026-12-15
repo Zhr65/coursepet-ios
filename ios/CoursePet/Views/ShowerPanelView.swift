@@ -44,6 +44,9 @@ struct ShowerPanelView: View {
                     .padding(.top, 8)
                 }
                 .refreshable { await load() }
+                // 点击非输入区域收起键盘
+                .scrollDismissesKeyboard(.interactively)
+                .onTapGesture { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
             }
             .navigationTitle("校园洗浴")
             .navigationBarTitleDisplayMode(.inline)
@@ -128,53 +131,78 @@ struct ShowerPanelView: View {
 
     // MARK: 账号配置（短信登录为主，手动配置收进折叠区）
 
+    private var isLoggedInQzxy: Bool {
+        balance != nil && usingOrders.isEmpty || balance != nil
+    }
+
     private var accountSection: some View {
         GlassCard(cornerRadius: 20, padding: 18) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Image(systemName: "key.fill").foregroundColor(.indigo)
                     Text("趣智账号").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if balance != nil {
+                        Label("已登录", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.green)
+                    }
                 }
-                Text("用手机号 + 短信验证码登录，登录后可查余额、正在洗浴和账单。")
-                    .font(.caption2).foregroundColor(.secondary)
+                if balance != nil {
+                    // 已登录：只显示账号 + 退出/重新登录按钮，不再显示验证码表单
+                    let acc = loadSavedAccount()
+                    Text(maskPhone(acc?.telephone ?? phone))
+                        .font(.subheadline.weight(.medium))
+                    Text("余额和正在进行的洗浴已同步")
+                        .font(.caption2).foregroundColor(.secondary)
+                    HStack(spacing: 10) {
+                        Button("刷新") { Task { await load() } }
+                            .buttonStyle(GlassButtonStyle())
+                        Button("退出登录") { logoutQzxy() }
+                            .buttonStyle(GlassButtonStyle())
+                    }
+                } else {
+                    Text("用手机号 + 短信验证码登录，登录后可查余额、正在洗浴和账单。")
+                        .font(.caption2).foregroundColor(.secondary)
 
-                TextField("手机号", text: $phone)
-                    .keyboardType(.phonePad)
-                    .textContentType(.telephoneNumber)
+                    TextField("手机号", text: $phone)
+                        .keyboardType(.phonePad)
+                        .textContentType(.telephoneNumber)
 
-                HStack(spacing: 10) {
-                    TextField("短信验证码", text: $smsCode)
-                        .keyboardType(.numberPad)
-                        .textContentType(.oneTimeCode)
+                    HStack(spacing: 10) {
+                        TextField("短信验证码", text: $smsCode)
+                            .keyboardType(.numberPad)
+                            .textContentType(.oneTimeCode)
+                        Button {
+                            Task { await sendCode() }
+                        } label: {
+                            if sendingCode {
+                                ProgressView().scaleEffect(0.7)
+                            } else {
+                                Text(codeSent ? "重新发送" : "获取验证码")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.indigo)
+                            }
+                        }
+                        .disabled(phone.count < 11 || sendingCode)
+                    }
+
+                    if let err = errorMessage {
+                        Text(err).font(.caption2).foregroundColor(.red)
+                    }
+
                     Button {
-                        Task { await sendCode() }
+                        Task { await smsLogin() }
                     } label: {
-                        if sendingCode {
-                            ProgressView().scaleEffect(0.7)
+                        if loggingIn {
+                            ProgressView()
                         } else {
-                            Text(codeSent ? "重新发送" : "获取验证码")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.indigo)
+                            Text("登录").frame(maxWidth: .infinity)
                         }
                     }
-                    .disabled(phone.count < 11 || sendingCode)
+                    .disabled(phone.count < 11 || smsCode.count < 4 || loggingIn)
+                    .buttonStyle(GlassButtonStyle())
                 }
-
-                if let err = errorMessage {
-                    Text(err).font(.caption2).foregroundColor(.red)
-                }
-
-                Button {
-                    Task { await smsLogin() }
-                } label: {
-                    if loggingIn {
-                        ProgressView()
-                    } else {
-                        Text("登录").frame(maxWidth: .infinity)
-                    }
-                }
-                .disabled(phone.count < 11 || smsCode.count < 4 || loggingIn)
-                .buttonStyle(GlassButtonStyle())
 
                 // 高级：手动填账号参数（从抓包/其他工具导出）
                 DisclosureGroup("手动配置账号参数", isExpanded: $showManualConfig) {
@@ -198,6 +226,21 @@ struct ShowerPanelView: View {
                 .font(.caption)
             }
         }
+    }
+
+    private func maskPhone(_ p: String) -> String {
+        guard p.count == 11 else { return p }
+        return String(p.prefix(3)) + "****" + String(p.suffix(4))
+    }
+
+    private func logoutQzxy() {
+        UserDefaults.standard.removeObject(forKey: "qzxy.account")
+        balance = nil
+        usingOrders = []
+        smsCode = ""
+        codeSent = false
+        // 清 QzxyClient 内存账号
+        Task { await QzxyClient.shared.configure(QzxyAccount()) }
     }
 
     // MARK: 短信登录动作

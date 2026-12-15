@@ -315,6 +315,9 @@ final class CampusStore: ObservableObject {
             grades = try? await gradeData
 
             lastRefresh = Date()
+            // 已登录用户每次刷新也顺手同步课表（登录成功的同步只在 login() 里调，
+            // 更新安装后不重新登录就永远不会拉课表）。
+            _ = await syncSchedule()
         } catch let e as CampusError {            lastError = e.errorDescription
             if e.needsLogin {
                 // token 和保存的密码都失效了：清登录态，让 UI 回登录页
