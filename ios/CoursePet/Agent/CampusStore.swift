@@ -204,46 +204,18 @@ final class CampusStore: ObservableObject {
             dm.savePublishedState()
         }
         guard !remote.isEmpty else { return 0 }
-        // CampusStore 本身是 @MainActor，这里已在主线程，不需要再包 MainActor.run
-        var existing = dm.courses
-        var addedCount = 0
-        var changed = false
-        for c in remote {
-            if let idx = existing.firstIndex(where: {
-                $0.name == c.name
-                    && $0.dayOfWeek == c.dayOfWeek
-                    && $0.startTime == c.startTime
-            }) {
-                // 教务为准覆盖。判定"是否有变化"只比业务字段——
-                // Course 的 Equatable 是合成的，含 id；而 id 每轮都是新 UUID，
-                // 直接 != 会恒为 true，导致每次刷新都白写一次盘。
-                let o = existing[idx]
-                let same = o.teacher == c.teacher
-                    && o.location == c.location
-                    && o.startTime == c.startTime
-                    && o.endTime == c.endTime
-                    && o.startWeek == c.startWeek
-                    && o.endWeek == c.endWeek
-                    && o.weekParity == c.weekParity
-                if !same {
-                    // 保留原 id：id 变了会让 Live Activity / 提醒重建，没必要
-                    var merged = c
-                    merged.id = o.id
-                    existing[idx] = merged
-                    changed = true
-                }
-            } else {
-                existing.append(c)
-                addedCount += 1
-                changed = true
-            }
-        }
-        // 注意：不能只判 addedCount>0。如果这一轮纯粹是"覆盖已有课的字段"
-        //（比如换教室、改周次），addedCount 是 0、数量也没变，但内容确实更新了，
-        // 漏掉就会把教务的最新值丢掉。
-        if changed {
-            dm.replaceCourses(existing)
-        }
+
+        // 整体替换（2026-12-15 定案）：教务是课表的唯一权威源。
+        //
+        // 之前用"合并"策略（name+day+startTime 匹配后覆盖），但用户此前通过
+        // AI 识别/手动导入留下了一批 weekParity=both 的旧课；教务数据里
+        // "计算机网络 周二(单周)" 与 "软件需求工程 周二(双周)" 时段不同，
+        // 匹配不上就被追加，旧的 both 课还在 → 双周也能看到单周课。
+        //
+        // 用户诉求明确："跟学校给的课表一模一样" → 直接整体替换。
+        // 教务 xls 里"无需表课程"在备注区、不在网格里，替换后自然不显示，正确。
+        let addedCount = remote.count
+        dm.replaceCourses(remote)
         lastScheduleSync = Date()
         return addedCount
     }
