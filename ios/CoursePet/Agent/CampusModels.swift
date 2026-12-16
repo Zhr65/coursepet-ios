@@ -25,6 +25,10 @@ struct CampusElectricity: Codable, Sendable {
     /// 可用支付方式（code, name）：01=支付宝 02=微信。电费也支持第三方支付，
     /// 只有选"余额支付"才需要 6 位一卡通密码。
     var payMethods: [(code: String, name: String)] = []
+    /// 是否需要支付密码（服务端 needPaymentPassword）
+    var needPaymentPassword: Bool = true
+    /// 是否开放了余额以外的支付渠道（服务端 canPayOther；本校实测为 false）
+    var canPayOther: Bool = false
 
     private enum CodingKeys: String, CodingKey {
         case remaining, unit, price, building, level, room, cardBalance, amountOptions

@@ -71,12 +71,18 @@ enum UJingAPI {
     // MARK: 请求头
 
     /// H5 通道与 Weex 通道的头完全不同——这是上游踩过的坑。
-    private static func headers(appCode: String, token: String, h5: Bool) -> [String: String] {
+    /// minimalHeaders=true 时只发 x-app-code/x-app-version（文档：stores/near 这个请求
+    /// 用 ZA + 2.4.18、不带 weex-version / UA；多带会被风控拒）。
+    private static func headers(appCode: String, token: String, h5: Bool,
+                                version: String, minimalHeaders: Bool) -> [String: String] {
         var h: [String: String] = [
             "x-app-code": appCode,
-            "x-app-version": appVersion,
+            "x-app-version": version,
         ]
-        if h5 {
+        if minimalHeaders {
+            // stores/near：只有这两个业务头 + Accept
+            h["Accept"] = "application/json"
+        } else if h5 {
             h["Content-Type"] = "application/json; charset=utf-8"
         } else {
             h["x-mobile-brand"] = mobileBrand
@@ -125,14 +131,16 @@ enum UJingAPI {
     /// 底层请求。
     static func call(method: String, path: String, appCode: String,
                      token: String = "", body: [String: Any]? = nil,
-                     h5: Bool = false) async throws -> UJingResult {
+                     h5: Bool = false, version: String = "2.4.14",
+                     minimalHeaders: Bool = false) async throws -> UJingResult {
         guard let u = url(path: path, h5: h5) else {
             throw UJingError.network("URL 拼接失败")
         }
         var request = URLRequest(url: u)
         request.httpMethod = method
         request.timeoutInterval = 25
-        for (k, v) in headers(appCode: appCode, token: token, h5: h5) {
+        for (k, v) in headers(appCode: appCode, token: token, h5: h5,
+                              version: version, minimalHeaders: minimalHeaders) {
             request.setValue(v, forHTTPHeaderField: k)
         }
         if method == "POST" {
@@ -201,10 +209,27 @@ enum UJingAPI {
                       appCode: codeWasher, token: token, h5: false)
     }
 
-    /// 余额
-    static func balance(token: String) async throws -> UJingResult {
-        try await call(method: "GET", path: "account/wallet/balance",
-                      appCode: codeWasher, token: token, h5: true)
+    /// 余额。真实路径是 `bill/user/balance?serviceSubjectId=<id>`（appCode BA）。
+    /// 我们之前写成 account/wallet/balance（h5=true，带 CA/）——该路径不存在，
+    /// 页面「余额」一直转圈就是这个原因（2026-12-16 按协议文档修正）。
+    static func balance(token: String, subjectID: Int) async throws -> UJingResult {
+        try await call(method: "GET",
+                      path: "bill/user/balance?serviceSubjectId=\(subjectID)",
+                      appCode: codeWasher, token: token, h5: false)
+    }
+
+    /// 空闲设备看板：按门店名查（keyword）。`data.storeInfo[]` 里：
+    ///   category 1=洗衣机 2=烘干机；access=空闲数；num=总数。
+    ///
+    /// 注意（协议文档实测）：
+    ///   · 别用不带 keyword 的附近列表——只回最近几十家，本校「13 栋」这类会被截掉；
+    ///   · 别用 devices/reserve——服务端回 1614「暂不支持预约，请扫码洗衣」；
+    ///   · 这一组头用 ZA（2.4.18），不带 weex / UA。
+    static func storesNear(token: String, keyword: String) async throws -> UJingResult {
+        let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        return try await call(method: "GET", path: "stores/near?keyword=\(q)",
+                              appCode: codeLogin, token: token, h5: false,
+                              version: "2.4.18", minimalHeaders: true)
     }
 
     // MARK: 吹风
