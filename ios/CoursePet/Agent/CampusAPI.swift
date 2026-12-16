@@ -1049,7 +1049,7 @@ private extension Optional where Wrapped == String {
 ///   · CAS 与教务是两个不同域名，HttpOnly / Path 限制会让自动罐子在跳转时漏发；
 ///   · iOS 上 URLSession 的自动跟随重定向里，某些情况下不会把 Set-Cookie 落到共享罐子。
 /// 复现：登录后 jw 域拿不到 JSESSIONID → 空教室页返回登录页 → 报「登录未成功」。
-final class JWCookieJar {
+final class JWCookieJar: @unchecked Sendable {
     private var cookies: [String: String] = [:]
 
     /// 从响应里收集 Set-Cookie → 存入 jar
