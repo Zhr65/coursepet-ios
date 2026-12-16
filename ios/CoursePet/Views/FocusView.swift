@@ -747,14 +747,12 @@ private struct TaskCard: View {
                         .cornerRadius(10)
                 }
                 .buttonStyle(.plain)
-                // 编辑菜单（改名 / 换色 / 删除）
+                // 编辑菜单（改名 / 换色 / 删除）——内置任务也能删
                 Menu {
                     Button { onEdit() } label: { Label("编辑任务", systemImage: "pencil") }
-                    if !task.isBuiltIn {
-                        Button(role: .destructive) {
-                            FocusStore.shared.removeTask(task)
-                        } label: { Label("删除任务", systemImage: "trash") }
-                    }
+                    Button(role: .destructive) {
+                        FocusStore.shared.removeTask(task)
+                    } label: { Label("删除任务", systemImage: "trash") }
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.caption)
@@ -838,10 +836,10 @@ private struct TaskEditSheet: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
-                if let task, !task.isBuiltIn {
+                if task != nil {
                     Section {
                         Button(role: .destructive) {
-                            store.removeTask(task)
+                            if let task { store.removeTask(task) }
                             dismiss()
                         } label: {
                             Label("删除这个任务", systemImage: "trash")

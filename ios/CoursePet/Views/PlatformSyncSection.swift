@@ -17,91 +17,126 @@ struct PlatformSyncSection: View {
 
     private var boundCount: Int { platformAccounts.count }
 
+    /// 平台显示名 + SF Symbol
+    private func platformIcon(_ platform: String) -> String {
+        platform == "chaoxing" ? "book.closed.fill" : "leaf.fill"
+    }
+    private func platformColor(_ platform: String) -> Color {
+        platform == "chaoxing" ? .orange : .green
+    }
+    private func platformName(_ platform: String) -> String {
+        platform == "chaoxing" ? "学习通" : "智慧树"
+    }
+
     var body: some View {
-        // 用 VStack 而不是 Section：现在挂在「生活」页的 ScrollView 作业列表里，
-        // Section 只在 Form/List 里有样式，在 ScrollView 里不起作用。
-        VStack(alignment: .leading, spacing: 12) {
-            // 绑定入口直接平铺显示（不再藏在 DisclosureGroup 里）——
-            // 用户反馈"智慧树无法进行绑定"：入口藏在折叠组里看不到，等于没有入口。
-            HStack(spacing: 10) {
-                Image(systemName: "link.circle.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(.indigo)
-                Text("课程平台绑定")
-                    .font(.subheadline.weight(.medium))
-                Spacer()
-                if boundCount > 0 {
-                    Text("已绑定 \(boundCount) 个")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-
-            // 学习通
-            if let cx = platformAccounts.first(where: { $0.platform == "chaoxing" }) {
-                boundRow(platform: "学习通", account: cx)
-                Button(role: .destructive) {
-                    showUnbindConfirm = true
-                } label: {
-                    Label("解绑学习通", systemImage: "minus.circle")
-                }
-                .disabled(platformBusy)
-                .alert("解绑学习通？", isPresented: $showUnbindConfirm) {
-                    Button("解绑", role: .destructive) { unbindChaoxing() }
-                    Button("取消", role: .cancel) { }
-                } message: {
-                    Text("同步来的学习通作业会一并删除，手动添加的作业不受影响。")
-                }
-            } else {
-                Button {
-                    showCxQrSheet = true
-                } label: {
-                    Label("扫码绑定学习通", systemImage: "qrcode")
-                        .frame(maxWidth: .infinity)
-                }
-                .disabled(platformBusy)
-            }
-
-            // 智慧树
-            if let zhs = platformAccounts.first(where: { $0.platform == "zhihuishu" }) {
-                boundRow(platform: "智慧树", account: zhs)
-                Button(role: .destructive) {
-                    showZhsUnbindConfirm = true
-                } label: {
-                    Label("解绑智慧树", systemImage: "minus.circle")
-                }
-                .disabled(platformBusy)
-                .alert("解绑智慧树？", isPresented: $showZhsUnbindConfirm) {
-                    Button("解绑", role: .destructive) { unbindZhihuishu() }
-                    Button("取消", role: .cancel) { }
-                } message: {
-                    Text("同步来的智慧树作业会一并删除，手动添加的作业不受影响。")
-                }
-            } else {
-                Button {
-                    showZhsQrSheet = true
-                } label: {
-                    Label("扫码绑定智慧树", systemImage: "qrcode")
-                        .frame(maxWidth: .infinity)
-                }
-                .disabled(platformBusy)
-            }
-
-            if let tip = platformTip {
-                Text(tip)
-                    .font(.caption)
-                    .foregroundColor(tip.contains("失败") ? .red : .secondary)
-            }
+        // 一张可折叠的卡片：头部一行（图标 + 标题 + 绑定数 + 旋转箭头），
+        // 点开才是各平台的状态与绑定/解绑按钮。之前平铺太丑、也没法收起。
+        VStack(alignment: .leading, spacing: 0) {
             Button {
-                refreshAssignmentsNow()
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    platformExpanded.toggle()
+                }
             } label: {
-                Label("立即刷新作业", systemImage: "arrow.clockwise")
+                HStack(spacing: 10) {
+                    Image(systemName: "link.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.indigo)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(Color.indigo.opacity(0.12)))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("课程平台绑定")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                        Text(boundCount > 0 ? "已绑定 \(boundCount) 个平台" : "绑定学习通 / 智慧树，作业自动同步")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    if boundCount > 0 {
+                        Text("\(boundCount)")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.indigo)
+                            .frame(width: 20, height: 20)
+                            .background(Circle().fill(Color.indigo.opacity(0.12)))
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                        .rotationEffect(.degrees(platformExpanded ? 0 : -90))
+                }
+                .contentShape(Rectangle())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
             }
-            .disabled(platformBusy || platformAccounts.isEmpty)
+            .buttonStyle(.plain)
+
+            if platformExpanded {
+                Divider().opacity(0.3).padding(.horizontal, 14)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    // 学习通
+                    platformRow(
+                        platform: "chaoxing",
+                        account: platformAccounts.first(where: { $0.platform == "chaoxing" }),
+                        onBind: { showCxQrSheet = true },
+                        onUnbind: { showUnbindConfirm = true }
+                    )
+                    // 智慧树
+                    platformRow(
+                        platform: "zhihuishu",
+                        account: platformAccounts.first(where: { $0.platform == "zhihuishu" }),
+                        onBind: { showZhsQrSheet = true },
+                        onUnbind: { showZhsUnbindConfirm = true }
+                    )
+
+                    if let tip = platformTip {
+                        Text(tip)
+                            .font(.caption2)
+                            .foregroundColor(tip.contains("失败") ? .red : .secondary)
+                            .padding(.horizontal, 2)
+                    }
+
+                    Button {
+                        refreshAssignmentsNow()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if platformBusy {
+                                ProgressView().scaleEffect(0.6)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text("立即刷新作业")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundColor(.indigo)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.indigo.opacity(0.08)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(platformBusy || platformAccounts.isEmpty)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(GlassSurface(cornerRadius: 14, cheap: true))
+        .background(GlassSurface(cornerRadius: 16, cheap: true))
+        .alert("解绑学习通？", isPresented: $showUnbindConfirm) {
+            Button("解绑", role: .destructive) { unbindChaoxing() }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text("同步来的学习通作业会一并删除，手动添加的作业不受影响。")
+        }
+        .alert("解绑智慧树？", isPresented: $showZhsUnbindConfirm) {
+            Button("解绑", role: .destructive) { unbindZhihuishu() }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text("同步来的智慧树作业会一并删除，手动添加的作业不受影响。")
+        }
         .onAppear {
             let server = AgentConfigStore.loadServerConfig()
             if server.isConfigured {
@@ -156,25 +191,68 @@ struct PlatformSyncSection: View {
     }
 
     // MARK: 已绑定状态行
-    private func boundRow(platform: String, account: AgentRemoteClient.PlatformAccountStatus) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: account.status == "ok" ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                .foregroundColor(account.status == "ok" ? .green : .orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(platform) · \(account.username)")
-                Text(statusText(account))
-                    .font(.caption)
-                    .foregroundColor(account.status == "ok" ? .secondary : .orange)
-            }
-            Spacer()
-        }
-    }
-
     private func statusText(_ a: AgentRemoteClient.PlatformAccountStatus) -> String {
         switch a.status {
         case "ok": return "同步正常"
         case "auth_failed": return a.lastError.isEmpty ? "登录失效，请解绑后重新绑定" : a.lastError
         default: return a.lastError.isEmpty ? "同步异常" : a.lastError
+        }
+    }
+
+    /// 一个平台的卡片行：未绑定→绑定按钮，已绑定→状态+解绑按钮。
+    private func platformRow(platform: String, account: AgentRemoteClient.PlatformAccountStatus?,
+                             onBind: @escaping () -> Void, onUnbind: @escaping () -> Void) -> some View {
+        let tint = platformColor(platform)
+        let name = platformName(platform)
+        return HStack(spacing: 10) {
+            Image(systemName: platformIcon(platform))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(tint)
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(tint.opacity(0.14)))
+
+            if let acc = account {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("\(name) · \(acc.username)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Text(statusText(acc))
+                        .font(.caption2)
+                        .foregroundColor(acc.status == "ok" ? .secondary : .orange)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button(action: onUnbind) {
+                    Text("解绑")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.red)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.red.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .disabled(platformBusy)
+            } else {
+                Text(name)
+                    .font(.caption.weight(.medium))
+                    .foregroundColor(.primary)
+                Spacer()
+                Button(action: onBind) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "qrcode")
+                            .font(.caption2)
+                        Text("绑定")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundColor(.indigo)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.indigo.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .disabled(platformBusy)
+            }
         }
     }
 

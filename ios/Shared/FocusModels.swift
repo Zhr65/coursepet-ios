@@ -52,6 +52,7 @@ enum FocusStatsRange: String, CaseIterable {
     case day = "日"
     case week = "周"
     case month = "月"
+    case year = "年"
 }
 
 // MARK: - 专注数据仓库
@@ -69,8 +70,9 @@ final class FocusStore: ObservableObject {
     private static let tasksFile = "focustasks.json"
     private static let sessionsFile = "focussessions.json"
     private static let settingsKey = "focus.settings.v1"
-    /// 记录保留天数（防止 sessions 无限膨胀）
-    private static let retentionDays = 90
+    /// 记录保留天数。用户要求「统计范围是一年」→ 保留一年，
+    /// 才能按年聚合；比原来的 90 天长，文件量级仍很小（一年最多几千条）。
+    private static let retentionDays = 365
 
     private init() {
         // App Group 优先；不可用时降级本地沙盒（数据永不静默丢失）
@@ -99,10 +101,18 @@ final class FocusStore: ObservableObject {
         tasks[i] = task
         saveTasks()
     }
+    /// 删除专注任务。2026-12-17：不再禁止删除内置任务（用户要求
+    /// "专注那里没有删除的功能，就是删除专注任务"）——任何任务都能删。
+    /// 已产生的 sessions 保留（统计仍按 taskName 显示）。
     func removeTask(_ task: FocusTask) {
-        guard !task.isBuiltIn else { return }
         tasks.removeAll { $0.id == task.id }
         saveTasks()
+    }
+
+    /// 删除一条专注记录（把某次记录从统计里去掉）
+    func removeSession(_ session: FocusSession) {
+        sessions.removeAll { $0.id == session.id }
+        saveSessions()
     }
 
     // MARK: 记录写入
@@ -140,14 +150,24 @@ final class FocusStore: ObservableObject {
         return (today.count, Int(secs / 60), longest / 60)
     }
 
-    /// 累计总览（累计卡：次数 / 总时长 / 日均时长）
+    /// 近一年内的会话（年度统计口径：今天往前推 365 天）
+    private func sessionsWithinYear(now: Date = Date()) -> [FocusSession] {
+        guard let cutoff = Calendar.current.date(byAdding: .day, value: -365, to: now) else {
+            return sessions
+        }
+        return sessions.filter { $0.start >= cutoff }
+    }
+
+    /// 累计总览（累计卡：次数 / 总时长 / 日均时长）——**近一年的累计**。
+    /// 用户要求「统计范围是一年，累积一年的专注时间放在一起」。
     func totalSummary(now: Date = Date()) -> (count: Int, totalMinutes: Int, dailyAvgMinutes: Int) {
-        guard !sessions.isEmpty else { return (0, 0, 0) }
-        let secs = sessions.reduce(0) { $0 + $1.durationSeconds }
+        let yearSessions = sessionsWithinYear(now: now)
+        guard !yearSessions.isEmpty else { return (0, 0, 0) }
+        let secs = yearSessions.reduce(0) { $0 + $1.durationSeconds }
         // 覆盖天数：从首条记录到今天（至少 1 天）
-        let firstDay = Calendar.current.startOfDay(for: sessions.map { $0.start }.min() ?? now)
+        let firstDay = Calendar.current.startOfDay(for: yearSessions.map { $0.start }.min() ?? now)
         let days = max(1, (Int(Calendar.current.dateComponents([.day], from: firstDay, to: now).day ?? 0) + 1))
-        return (sessions.count, Int(secs / 60), Int(secs / 60 / days))
+        return (yearSessions.count, Int(secs / 60), Int(secs / 60 / days))
     }
 
     /// 区间内按任务聚合的时长分布（饼图数据源），按时长降序
@@ -163,6 +183,8 @@ final class FocusStore: ObservableObject {
         case .month:
             guard let monthStart = cal.dateInterval(of: .month, for: now)?.start else { return [] }
             filtered = sessions.filter { $0.start >= monthStart }
+        case .year:
+            filtered = sessionsWithinYear(now: now)
         }
         // 按任务聚合
         var buckets: [String: (secs: Int, color: Int)] = [:]
