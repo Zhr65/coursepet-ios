@@ -335,6 +335,28 @@ actor CampusAPI {
         return card
     }
 
+    /// 校园卡交易记录（近 30 天，分页）。
+    /// 实测接口：POST /api/v2/campus-card/transactions，body 只需 accessToken，
+    /// 可选 pageNo/pageSize（默认 1/20）。返回 data.transactions[]。
+    func fetchCardTransactions(token: String, pageNo: Int = 1, pageSize: Int = 20) async throws -> [CampusCardTransaction] {
+        let raw = try await callXllite(path: "/api/v2/campus-card/transactions",
+                                       payload: ["accessToken": token,
+                                                 "pageNo": pageNo,
+                                                 "pageSize": pageSize])
+        guard let d = raw as? [String: Any],
+              let arr = d["transactions"] as? [[String: Any]] else { return [] }
+        return arr.compactMap { item in
+            var t = CampusCardTransaction()
+            t.date = (item["date"] as? String) ?? ""
+            t.summary = (item["summary"] as? String) ?? ""
+            t.merchantName = (item["merchantName"] as? String) ?? ""
+            t.amount = (item["amount"] as? String) ?? ""
+            t.isRefund = (item["isRefund"] as? String) ?? ""
+            t.journo = (item["journo"] as? String) ?? ""
+            return t
+        }
+    }
+
     /// 校园卡充值配置（金额档位 + 可用的支付方式）
     func fetchCardRechargeConfig(token: String) async throws -> (amounts: [Double], payMethods: [(code: String, name: String)]) {
         let raw = try await callXllite(path: "/api/v2/campus-card/recharge/config",

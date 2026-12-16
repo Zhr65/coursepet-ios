@@ -22,6 +22,7 @@ struct SchoolView: View {
     @State private var showExams = false
     @State private var showShower = false
     @State private var showWasher = false
+    @State private var showCardTransactions = false
     @State private var showTextbooks = false
     @State private var rechargeTarget: RechargeTarget = .electricity
     @State private var appeared = false
@@ -73,6 +74,7 @@ struct SchoolView: View {
             .sheet(isPresented: $showExams) { CampusExamListSheet() }
             .sheet(isPresented: $showShower) { ShowerPanelView() }
             .sheet(isPresented: $showWasher) { WasherPanelView() }
+            .sheet(isPresented: $showCardTransactions) { CardTransactionsView() }
             .sheet(isPresented: $showTextbooks) { TextbookStockView() }
         }
         .task {
@@ -309,22 +311,8 @@ struct SchoolView: View {
                 .enter(index: 0, appeared: appeared)
 
             HStack(spacing: 12) {
-                // 校园卡
-                assetCard(
-                    icon: "creditcard.fill", tint: .teal, title: "校园卡",
-                    value: String(format: "¥%.2f", store.card?.mainBalance ?? 0),
-                    subtitle: "主钱包 · 消费与充值", index: 1
-                ) {
-                    HStack(spacing: 8) {
-                        smallAction("付款码", icon: "qrcode") {
-                            haptic(); showPayCode = true
-                        }
-                        smallAction("充值", icon: "plus") {
-                            haptic(); rechargeTarget = .card; showRecharge = true
-                        }
-                    }
-                }
-
+                // 校园卡：整卡点击 → 交易记录（与电费卡一致的交互）
+                cardCard(index: 1)
                 // 电费：带环形进度
                 electricityCard(index: 2)
             }
@@ -406,6 +394,50 @@ struct SchoolView: View {
     private func priceLabel(_ elec: CampusElectricity?) -> String {
         guard let e = elec else { return "点此充值" }
         return String(format: "电价 ¥%.2f/度 · 点此充值", e.price)
+    }
+
+    /// 校园卡卡片：上半部分点击 → 交易记录；底部保留付款码/充值入口
+    private func cardCard(index: Int) -> some View {
+        GlassCard(cornerRadius: 18, padding: 13) {
+            VStack(alignment: .leading, spacing: 7) {
+                // 可点区域（余额 + 标题）：进交易记录
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text("校园卡")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Image(systemName: "creditcard.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.teal)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(Color.teal.opacity(0.14)))
+                    }
+                    RollingNumber(value: store.card?.mainBalance ?? 0, unit: "元",
+                                  tint: .primary, fontSize: 24)
+                    Text("主钱包 · 点看交易记录")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    haptic(); showCardTransactions = true
+                }
+
+                HStack(spacing: 8) {
+                    smallAction("付款码", icon: "qrcode") {
+                        haptic(); showPayCode = true
+                    }
+                    smallAction("充值", icon: "plus") {
+                        haptic(); rechargeTarget = .card; showRecharge = true
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .enter(index: index, appeared: appeared)
     }
 
     private func assetCard<Actions: View>(

@@ -106,6 +106,43 @@ struct CampusCard: Codable, Sendable {
     }
 }
 
+// MARK: - 校园卡交易记录
+
+struct CampusCardTransaction: Codable, Sendable, Identifiable {
+    /// "2026-12-16 19:38:16"
+    var date: String = ""
+    /// "POS扫码微信消费消费"
+    var summary: String = ""
+    /// "学苑1楼22档口"
+    var merchantName: String = ""
+    /// "-13.00"（字符串，负数=消费，正数=充值/退款）
+    var amount: String = ""
+    /// "0"/"1" 是否退款
+    var isRefund: String = ""
+    var journo: String = ""
+
+    var id: String { journo.isEmpty ? date + summary + amount : journo }
+
+    private enum CodingKeys: String, CodingKey {
+        case date, summary, merchantName, amount, isRefund, journo
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        date = (try? c.decodeIfPresent(String.self, forKey: .date)) ?? ""
+        summary = (try? c.decodeIfPresent(String.self, forKey: .summary)) ?? ""
+        merchantName = (try? c.decodeIfPresent(String.self, forKey: .merchantName)) ?? ""
+        amount = (try? c.decodeIfPresent(String.self, forKey: .amount)) ?? ""
+        isRefund = (try? c.decodeIfPresent(String.self, forKey: .isRefund)) ?? ""
+        journo = (try? c.decodeIfPresent(String.self, forKey: .journo)) ?? ""
+    }
+
+    var amountValue: Double { Double(amount) ?? 0 }
+    var isIncome: Bool { amountValue > 0 }
+}
+
 // MARK: - 考试
 
 struct CampusExam: Codable, Sendable, Identifiable {

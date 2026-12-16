@@ -57,6 +57,12 @@ final class CampusStore: ObservableObject {
     @Published private(set) var grades: CampusGrades?
     @Published private(set) var textbooks: [CampusTextbook] = []
     @Published private(set) var classrooms: [CampusClassroom] = []
+    /// 校园卡交易记录（近 30 天）
+    @Published private(set) var cardTransactions: [CampusCardTransaction] = []
+    /// 交易记录是否加载中
+    @Published private(set) var cardTransactionsLoading = false
+    /// 交易记录加载失败原因
+    @Published private(set) var cardTransactionsError: String = ""
 
     /// 正在刷新哪个区块（UI 显示骨架/转圈）
     @Published private(set) var refreshing = false
@@ -317,6 +323,27 @@ final class CampusStore: ObservableObject {
         guard let token = try? await ensureToken() else { return }
         if let c = try? await api.fetchCard(token: token) {
             card = c
+        }
+    }
+
+    /// 拉校园卡交易记录（近 30 天）
+    func loadCardTransactions() async {
+        guard isLoggedIn else {
+            cardTransactionsError = "请先登录校园账号"
+            return
+        }
+        guard let token = try? await ensureToken() else {
+            cardTransactionsError = "登录已过期，请重新登录校园账号"
+            return
+        }
+        cardTransactionsLoading = true
+        cardTransactionsError = ""
+        defer { cardTransactionsLoading = false }
+        do {
+            let list = try await api.fetchCardTransactions(token: token)
+            cardTransactions = list
+        } catch {
+            cardTransactionsError = error.localizedDescription
         }
     }
 
