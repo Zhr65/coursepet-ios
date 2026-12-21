@@ -48,6 +48,10 @@ from .security import (
 
 app = FastAPI(title="CoursePet API", version="2.0")
 
+# IPA 静态分发：/dist/apps.json + /dist/CoursePet.ipa（自建源，加速国内下载）
+from .static_dist import mount_static  # noqa: E402
+mount_static(app)
+
 
 @app.on_event("startup")
 def on_startup() -> None:

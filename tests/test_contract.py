@@ -70,6 +70,8 @@ def main():
     check('趋势图', 'trendBars' in focus)
     check('时段分布', 'timeOfDaySlots' in focus)
 
+    check('dist 静态分发路由已挂载', 'from .static_dist import mount_static' in be_main and 'mount_static(app)' in be_main)
+
     print('✔ 前后端契约检查全部通过')
 
 
