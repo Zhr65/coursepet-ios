@@ -104,6 +104,8 @@ class CourseIn(BaseModel):
     start_time: str  # "08:00"
     end_time: str
     week_parity: str = "all"
+    start_week: int = 1
+    end_week: int = 20
 
 
 class CoursesSyncIn(BaseModel):

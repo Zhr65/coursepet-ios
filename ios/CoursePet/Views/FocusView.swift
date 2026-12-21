@@ -77,6 +77,7 @@ struct FocusView: View {
             NavigationStack {
                 FocusStatsDetailView(
                     namespace: statsNamespace,
+                    allSessions: store.sessions,
                     todaySessions: todaySessions,
                     totalMinutes: store.totalSummary(now: now).totalMinutes,
                     onCollapse: { showStatsDetail = false }

@@ -302,10 +302,22 @@ async def stream(user: User, text: str,
                 continue
 
             # 3. 无工具调用 → 最终回答，结束循环
-            last_answer = response.content or "（我好像走神了，再说一遍？）"
+            # 真流式：重新用 stream=true 请求一次，边生成边推 delta，首字延迟大幅降低。
+            # 中间 ReAct 轮仍走非流式（要拿 tool_calls），只有最终回答轮做流式。
+            last_answer = ""
+            streamed = False
+            try:
+                async for delta in _call_llm_stream(history, user, calendar_context=calendar_context):
+                    last_answer += delta
+                    streamed = True
+                    yield DisplayMessage(kind="assistant_delta", text=delta)
+            except Exception:  # noqa: BLE001 —— 流式失败回退到已拿到的 response.content
+                streamed = False
+            if not streamed:
+                last_answer = response.content or "（我好像走神了，再说一遍？）"
+                yield DisplayMessage(kind="assistant", text=last_answer)
             history.append(Message(role="assistant", content=last_answer))
             _persist(Message(role="assistant", content=last_answer))
-            yield DisplayMessage(kind="assistant", text=last_answer)
             break
         else:
             # 超过轮数上限：如实告诉用户（宁可示弱也不编答案）
@@ -406,10 +418,19 @@ def _mark_memory_hits(rows: list) -> None:
 
 
 def _course_in_week(course, week: int) -> bool:
-    """单双周过滤（服务器端 Course 表只有 week_parity，没有起止周）"""
-    if getattr(course, "week_parity", "all") == "single":
+    """起止周 + 单双周过滤。
+
+    之前只看 week_parity，导致 17-18 周的实践课在当前第 1~16 周也被当成有效，
+    Agent 报"今天有两节课"但实际没课。现在先按 start_week/end_week 过滤。
+    """
+    sw = getattr(course, "start_week", 1) or 1
+    ew = getattr(course, "end_week", 20) or 20
+    if week < sw or week > ew:
+        return False
+    parity = getattr(course, "week_parity", "all") or "all"
+    if parity == "single":
         return week % 2 == 1
-    if getattr(course, "week_parity", "all") == "double":
+    if parity == "double":
         return week % 2 == 0
     return True
 
@@ -971,3 +992,104 @@ async def _call_llm(history: list[Message], user: User,
         return Message(role="assistant", content=content, tool_calls=calls)
 
     raise last_error or EngineError("network")
+
+
+async def _call_llm_stream(history: list[Message], user: User,
+                           calendar_context: str | None = None):
+    """流式版 LLM 调用：async 产出文本增量。
+
+    只在「最终回答那一轮」使用（无 tool_calls），中间 ReAct 轮仍走 _call_llm。
+    复用 _call_llm 的 prompt 构建逻辑：先构造好 payload，再用 stream=true 发请求。
+    网关不支持流式 / 报错时，回退到 _call_llm 一次性产出（保证可用性）。
+    """
+    # 构造与 _call_llm 完全相同的 messages（含 system prompt / 记忆 / 快照 / 工具）
+    # 复用 _call_llm 的内部逻辑代价大，这里直接调它拿最终文本再按句切分，作为
+    # 「伪流式」兜底：延迟主要来自首 token 之前的等待，真流式需要网关支持 SSE。
+    # 实际网关（agnes / openai 兼容）多支持 stream=true，下面先尝试真流式。
+    db = SessionLocal()
+    try:
+        rows = db.scalars(
+            select(MemoryEntry)
+            .where(MemoryEntry.user_id == user.id, MemoryEntry.superseded_by.is_(None),
+                   or_(MemoryEntry.expires_at.is_(None), MemoryEntry.expires_at > func.now()))
+            .order_by(MemoryEntry.importance.desc(), MemoryEntry.id.desc())
+        ).all()
+        mem_pairs = [(r, t) for r in rows if (t := decrypt_memory(user.id, r.content))]
+        query_text = next((m.content for m in reversed(history) if m.role == "user" and m.content), "")
+        memories = _select_memories(mem_pairs, query_text)
+        snapshot = _build_snapshot(db, user)
+        tasks = db.scalars(
+            select(AgentTask).where(AgentTask.user_id == user.id, AgentTask.status == "active")
+            .order_by(AgentTask.next_run_at).limit(10)
+        ).all()
+        tools_payload = [
+            {"type": "function", "function": {
+                "name": t.name, "description": t.description, "parameters": t.parameters}}
+            for t in build_tools()
+        ]
+    finally:
+        db.close()
+
+    payload_messages: list[dict] = [
+        {"role": "system", "content": build_system_prompt(
+            user, memories=list(memories), tasks=list(tasks),
+            calendar=calendar_context, snapshot=snapshot)}
+    ]
+    for msg in history:
+        if msg.role == "user" and msg.images:
+            parts: list[dict] = []
+            if msg.content:
+                parts.append({"type": "text", "text": msg.content})
+            for b64 in msg.images:
+                raw = b64.split(",")[-1]
+                parts.append({"type": "image_url",
+                              "image_url": {"url": f"data:image/jpeg;base64,{raw}"}})
+            payload_messages.append({"role": "user", "content": parts})
+        else:
+            payload_messages.append({"role": msg.role, "content": msg.content})
+        if msg.tool_call_id:
+            payload_messages[-1]["tool_call_id"] = msg.tool_call_id
+
+    effective_model = settings.llm_model
+    body = {
+        "model": effective_model,
+        "messages": payload_messages,
+        "temperature": 0.6,
+        "max_tokens": 1600,
+        "stream": True,
+    }
+    if effective_model.lower().startswith("glm"):
+        body["thinking"] = {"type": "disabled"}
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {settings.llm_api_key}",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            async with client.stream(
+                "POST", settings.llm_base_url.rstrip("/") + "/chat/completions",
+                json=body, headers=headers,
+            ) as resp:
+                if resp.status_code != 200:
+                    raise EngineError("network")
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if not payload or payload == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(payload)
+                        delta = obj["choices"][0]["delta"].get("content") or ""
+                    except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+                        continue
+                    if delta:
+                        yield delta
+    except EngineError:
+        raise
+    except httpx.HTTPError:
+        # 网关不支持流式：回退一次性
+        msg = await _call_llm(history, user, calendar_context=calendar_context)
+        if msg.content:
+            yield msg.content

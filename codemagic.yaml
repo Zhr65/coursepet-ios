@@ -21,18 +21,17 @@ workflows:
         - github_credentials
 
     scripts:
-      # 0. 静态预检（本地 Windows 上没有 Swift 编译器，这类类型错误只能靠脚本扫）
-      #    扫的是 Dictionary 数组直接进 ForEach 这类高频编译失败点，
-      #    提前失败比白烧 10 分钟构建额度划算。
-      - name: 静态预检
+      # 0. 自动化测试平台（6 组：Web 原型 / JS 抽取器 / 后端逻辑 / Swift 静态 / 契约 / iOS 兼容性）
+      #    构建前全跑一遍，提前失败比白烧 10 分钟构建额度划算。
+      - name: 自动化测试平台
         script: |
-          if [ -f tools/swift_type_risks.py ]; then
-            python3 tools/swift_type_risks.py || {
-              echo "::error::静态预检未通过（Dictionary/ForEach 类型风险）"
+          if [ -f tests/run.mjs ]; then
+            node tests/run.mjs || {
+              echo "::error::自动化测试未通过，终止构建"
               exit 1
             }
           else
-            echo "跳过：tools/swift_type_risks.py 不存在"
+            echo "跳过：tests/run.mjs 不存在"
           fi
 
       # 1. 安装 XcodeGen（从 project.yml 生成 .xcodeproj）

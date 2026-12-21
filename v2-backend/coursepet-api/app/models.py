@@ -70,6 +70,10 @@ class Course(Base):
     start_time: Mapped[str] = mapped_column(String(5))  # "08:00"
     end_time: Mapped[str] = mapped_column(String(5))
     week_parity: Mapped[str] = mapped_column(String(6), default="all")  # all/single/double
+    # 起止周（教务课表逐门课自带）。没有这两个字段时，17-18 周的实践课在当前
+    # 第 1~16 周也会被当成有效 → Agent 报"今天有两节课"但实际没课。
+    start_week: Mapped[int] = mapped_column(default=1)
+    end_week: Mapped[int] = mapped_column(default=20)
 
     owner: Mapped[User] = relationship(back_populates="courses")
 

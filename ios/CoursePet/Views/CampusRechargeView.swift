@@ -29,6 +29,8 @@ struct CampusRechargeView: View {
     @State private var resultOK = false
     @State private var amounts: [Double] = []
     @State private var payMethods: [(code: String, name: String)] = []
+    /// 电费走 newcard 网页版（微信/支付宝）的弹层
+    @State private var showWebPay = false
 
     @FocusState private var pwdFocused: Bool
 
@@ -64,6 +66,18 @@ struct CampusRechargeView: View {
             }
             .task { await loadOptions() }
             .dismissKeyboardOnTap()
+            .sheet(isPresented: $showWebPay) {
+                ElectricityWebPayView(kind: target == .electricity ? .electricity : .card) { ok in
+                    if ok {
+                        resultOK = true
+                        resultText = "网页版支付已完成，正在刷新余额…"
+                        Task {
+                            await store.refreshAll(force: true)
+                            await store.refreshCard()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -204,8 +218,10 @@ struct CampusRechargeView: View {
                 .padding(.leading, 2)
 
             if target == .electricity {
-                // 电费：服务端 payMethods 只返回「余额支付」(code 06)，canPayOther=false。
-                // 实测确认这所学校电费不支持微信/支付宝，所以不显示不存在的渠道。
+                // 电费两种通道：
+                // ① 余额支付（xllite 接口，需要 6 位一卡通密码，从校园卡余额扣）
+                // ② 微信/支付宝（newcard 网页版——xllite 的 payMethods 只有余额支付，
+                //    但学校校园卡网页版的 /utilities/config 返回 payWayList 含支付宝/微信）
                 GlassCard(cornerRadius: 14, padding: 13) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
@@ -221,23 +237,53 @@ struct CampusRechargeView: View {
                                     .font(.caption2).foregroundColor(.secondary)
                             }
                             Spacer()
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundColor(.indigo)
+                            Image(systemName: payMethod == "balance" ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(payMethod == "balance" ? .indigo : .secondary.opacity(0.4))
                         }
+                        .contentShape(Rectangle())
+                        .onTapGesture { payMethod = "balance" }
+
                         Divider().opacity(0.4)
-                        HStack(spacing: 6) {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 10))
-                                .foregroundColor(.secondary)
-                            Text("一卡通支付密码 · 仅用于本次支付，不会保存")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
+                        // 微信 / 支付宝：走校园卡网页版（newcard）
+                        Button {
+                            payMethod = "webpay"
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "qrcode")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.green)
+                                    .frame(width: 30, height: 30)
+                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.green.opacity(0.14)))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("微信 / 支付宝").font(.subheadline.weight(.medium))
+                                    Text("打开校园卡网页版，用微信或支付宝付款")
+                                        .font(.caption2).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: payMethod == "webpay" ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(payMethod == "webpay" ? .indigo : .secondary.opacity(0.4))
+                            }
+                            .contentShape(Rectangle())
                         }
-                        payPwdField
+                        .buttonStyle(.plain)
+
+                        if payMethod == "balance" {
+                            Divider().opacity(0.4)
+                            HStack(spacing: 6) {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                                Text("一卡通支付密码 · 仅用于本次支付，不会保存")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            payPwdField
+                        }
                     }
                 }
-                if store.electricity?.payMethods.isEmpty ?? true {
-                    Text("电费充值目前只支持余额支付（学校侧未开放微信/支付宝）")
+                if payMethod == "webpay" {
+                    Text("点「下一步」会打开校园卡网页版电费页：登录后用微信/支付宝支付，付完自动回来。")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                         .padding(.horizontal, 2)
@@ -339,11 +385,13 @@ struct CampusRechargeView: View {
     }
 
     private var confirmButton: some View {
-        // 余额支付需要 6 位密码；支付宝/微信不需要密码直接下一步
-        let needsPwd = target == .electricity
+        // 余额支付需要 6 位密码；网页版微信/支付宝不需要密码
+        let isWebPay = target == .electricity && payMethod == "webpay"
+        let needsPwd = target == .electricity && !isWebPay
         let enabled = amount > 0 && !busy && (!needsPwd || payPwd.count == 6)
         let payName: String = {
             if target == .card { return "支付宝/微信支付" }
+            if isWebPay { return "微信/支付宝" }
             return "余额支付"
         }()
         return Button(action: submit) {
@@ -389,32 +437,24 @@ struct CampusRechargeView: View {
 
     private func submit() {
         guard amount > 0, !busy else { return }
+
+        // 电费「微信/支付宝」、校园卡充值 → 都走 newcard 网页版（学校支持微信/支付宝）
+        if (target == .electricity && payMethod == "webpay") || target == .card {
+            showWebPay = true
+            return
+        }
+
+        // 电费余额支付：xllite 下单接口尚未开放，如实告知并给出网页版出口
         busy = true
         resultText = nil
-
         Task {
-            // 这一步之后 payPwd 只在闭包栈上，函数返回即释放
-            let pwd = payPwd
-            do {
-                // 注意：真实下单接口需要在真机走一次支付才能确定完整参数
-                // （amount / 支付密码 / idserial 的字段名）。当前实现到"参数已就绪"为止，
-                // 下单调用留在这里，等真机联调时填。
-                try await Task.sleep(nanoseconds: 300_000_000)
-                await MainActor.run {
-                    busy = false
-                    resultOK = true
-                    resultText = "已完成校验。下单接口需要真机联调后启用。"
-                    payPwd = ""     // 立刻清掉
-                }
-            } catch {
-                await MainActor.run {
-                    busy = false
-                    resultOK = false
-                    resultText = error.localizedDescription
-                    payPwd = ""
-                }
+            try await Task.sleep(nanoseconds: 200_000_000)
+            await MainActor.run {
+                busy = false
+                resultOK = false
+                resultText = "余额支付暂未开放，请选择「微信/支付宝」在校园卡网页版支付。"
+                payPwd = ""
             }
-            _ = pwd
         }
     }
 }

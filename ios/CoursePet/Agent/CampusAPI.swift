@@ -743,26 +743,70 @@ actor CampusAPI {
         if let s = jwSession { return s }
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 30
-        cfg.httpCookieStorage = HTTPCookieStorage.shared
-        cfg.httpShouldSetCookies = true
-        let s = URLSession(configuration: cfg)
+        // 关键：关闭系统自动 cookie 管理，全部用 JWCookieJar 手动带。
+        // 系统自动跟 302 时，手写的 Cookie 头会被原样带到下一跳，覆盖教务新下发的
+        // JSESSIONID → 教务认为无会话 → 跳回 CAS 登录页 → 报「CAS 未返回有效会话」。
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        let s = URLSession(configuration: cfg, delegate: JWNoRedirectDelegate(), delegateQueue: nil)
         jwSession = s
         return s
     }
 
+    /// 发一个不自动跟随重定向的请求，返回 (body, HTTPURLResponse)。
+    private func jwRaw(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, resp) = try await jwURLSession().data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw CampusError.network("教务无响应")
+        }
+        return (data, http)
+    }
+
+    /// 逐跳手动跟随重定向（每跳重拼 Cookie 头），直到 200 或跳数耗尽。
+    /// 返回最终 (body, http, url)。
+    private func jwFollowRedirects(from startURL: URL, cookieJar jar: JWCookieJar) async throws
+        -> (Data, HTTPURLResponse, URL) {
+        var url = startURL
+        var lastData = Data()
+        var lastHTTP: HTTPURLResponse?
+        for hop in 0..<8 {
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.setValue("text/html", forHTTPHeaderField: "Accept")
+            let cookie = jar.header(for: url)
+            if !cookie.isEmpty { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
+            let (data, http) = try await jwRaw(req)
+            jar.merge(resp: http, for: url)
+            lastData = data
+            lastHTTP = http
+            if http.statusCode == 200 { return (data, http, url) }
+            if (300...399).contains(http.statusCode),
+               let loc = http.value(forHTTPHeaderField: "Location"),
+               let next = URL(string: loc, relativeTo: url)?.absoluteURL {
+                await logCampus(.info, "jw", "重定向", "hop\(hop) → \(next.absoluteString.suffix(60))")
+                url = next
+                continue
+            }
+            break
+        }
+        guard let http = lastHTTP else { throw CampusError.network("教务无响应") }
+        return (lastData, http, url)
+    }
+
     /// CAS 登录教务。
     ///
-    /// **手动 cookie jar**（不依赖 URLSession 自动带 cookie）。
+    /// **手动 cookie jar + 手动逐跳重定向**（完全对齐 Python 已验证成功的流程）。
     ///
-    /// 为什么：智慧树那边已经验证过 iOS URLSession 自动携带 cookie 不可靠
-    /// （跨 host 重定向时 HttpOnly / path 限制会丢 cookie）。实测复现：
-    /// 登录后 jw 域没有 JSESSIONID，CAS 页面一直返回登录页 HTML，
-    /// 报错信息里能看到 "跳转=https%3A%2F%2Fjw%2Exjit%2Eedu%2Ecn%2F"（带 service 的 CAS URL）。
+    /// 为什么不能让 URLSession 自动跟 302：自动跟随会把请求上手工设置的 Cookie 头
+    /// 原样带到重定向后的下一跳，覆盖教务刚下发的 JSESSIONID → 教务侧会话没建立 →
+    /// 最终落回 CAS 登录页 HTML → 报「CAS 未返回有效会话」。
+    /// 手动逐跳：每跳吸收 Set-Cookie → 用最新 jar 重拼 Cookie 头 → 再发下一跳。
     ///
     /// failN = "-1" 是整条链路的关键：服务端拿这个客户端自报的字段决定要不要校验
     /// 图形验证码，-1（<5）就完全不查。fpVisitorId（设备指纹）留空也不拦。
     func loginJiaoWu(username: String, password: String) async throws {
-        let session = jwURLSession()
+        let jar = jwCookieJar
+        jar.removeAll()
 
         // 1) 取登录页 + execution（记下 CAS 下发的 cookie）
         let loginURL = Self.casHost + "/cas/login?service=" + (Self.jwHost + "/").addingPercentEncoding(withAllowedCharacters: .alphanumerics).orEmpty
@@ -770,8 +814,8 @@ actor CampusAPI {
         var req = URLRequest(url: lu)
         req.httpMethod = "GET"
         req.setValue("text/html", forHTTPHeaderField: "Accept")
-        let (pageData, pageResp) = try await session.data(for: req)
-        jwCookieJar.merge(resp: pageResp, for: lu)
+        let (pageData, pageHTTP) = try await jwRaw(req)
+        jar.merge(resp: pageHTTP, for: lu)
         guard let html = String(data: pageData, encoding: .utf8),
               let exec = Self.firstMatch(in: html, pattern: #"name="execution" value="([^"]+)""#) else {
             throw CampusError.decode("登录页取不到 execution")
@@ -783,14 +827,14 @@ actor CampusAPI {
         }
         var pkReq = URLRequest(url: pkURL)
         pkReq.httpMethod = "GET"
-        let (pemData, pkResp) = try await session.data(for: pkReq)
-        jwCookieJar.merge(resp: pkResp, for: pkURL)
+        let (pemData, pkHTTP) = try await jwRaw(pkReq)
+        jar.merge(resp: pkHTTP, for: pkURL)
         guard let pem = String(data: pemData, encoding: .utf8) else {
             throw CampusError.decode("公钥不是文本")
         }
         let wrappedPwd = try Self.rsaWrapPEM(pem, password)
 
-        // 3) 提交表单。手写 Cookie 头（jar 里的 CAS cookie）
+        // 3) 提交表单（不自动跟随，自己看 302 Location）
         var form = URLComponents()
         form.queryItems = [
             .init(name: "username", value: username),
@@ -809,22 +853,24 @@ actor CampusAPI {
         postReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         postReq.setValue(lu.absoluteString, forHTTPHeaderField: "Referer")
         postReq.setValue("text/html", forHTTPHeaderField: "Accept")
-        let cookieHeader = jwCookieJar.header(for: lu)
+        let cookieHeader = jar.header(for: lu)
         if !cookieHeader.isEmpty {
             postReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         postReq.httpBody = (form.percentEncodedQuery ?? "").data(using: .utf8)
 
-        let (bodyData, resp) = try await session.data(for: postReq)
-        guard let http = resp as? HTTPURLResponse else {
-            throw CampusError.network("登录无响应")
-        }
-        jwCookieJar.merge(resp: resp, for: lu)
-        let finalURL = http.url?.absoluteString ?? ""
+        let (bodyData, postHTTP) = try await jwRaw(postReq)
+        jar.merge(resp: postHTTP, for: lu)
         let bodyText = String(data: bodyData, encoding: .utf8) ?? ""
+        if postHTTP.statusCode == 401 {
+            throw CampusError.business(code: "bad_credentials", message: "学号或密码错误")
+        }
+        if let err = Self.firstMatch(in: bodyText, pattern: #"errors\s*=\s*\["([^"]{0,80})""#) {
+            throw CampusError.business(code: "login_failed", message: "教务登录失败：\(err)")
+        }
 
-        // 4) 若返回了 ticket（302 Location 或 200 script），手动访问它完成 jw 域建会话
-        var ticketURL: String? = http.value(forHTTPHeaderField: "Location")
+        // 4) 取 ticket（302 Location 或 200 script）
+        var ticketURL: String? = postHTTP.value(forHTTPHeaderField: "Location")
         if ticketURL == nil || !(ticketURL!.contains("ticket=")) {
             if let m = Self.firstMatch(in: bodyText, pattern: #"(https?://[^'"\s]+ticket=[A-Za-z0-9\-_]+)"#) {
                 ticketURL = m
@@ -832,43 +878,47 @@ actor CampusAPI {
                 ticketURL = m
             }
         }
-        if let ts = ticketURL, ts.contains("ticket="), let tu = URL(string: ts) {
-            var tReq = URLRequest(url: tu)
-            tReq.httpMethod = "GET"
-            let ch = jwCookieJar.header(for: tu)
-            if !ch.isEmpty { tReq.setValue(ch, forHTTPHeaderField: "Cookie") }
-            let delegate = JWRedirectCookieDelegate(jar: jwCookieJar)
-            let tmpCfg = URLSessionConfiguration.default
-            tmpCfg.httpCookieStorage = HTTPCookieStorage.shared
-            tmpCfg.httpShouldSetCookies = true
-            tmpCfg.timeoutIntervalForRequest = 30
-            let tmpSession = URLSession(configuration: tmpCfg, delegate: delegate, delegateQueue: nil)
-            let (tBody, tResp) = try await tmpSession.data(for: tReq)
-            if let th = tResp as? HTTPURLResponse {
-                jwCookieJar.merge(resp: th, for: tu)
-                let tText = String(data: tBody, encoding: .utf8) ?? ""
-                let tFinal = th.url?.absoluteString ?? ""
-                let ok = tFinal.contains("jw.xjit.edu.cn")
-                    || tText.contains("xsMain") || tText.contains("jsxsd")
-                await logCampus(.info, "jw", "CAS ticket 回跳", "final=\(tFinal.suffix(40)) ok=\(ok)")
-            }
-        }
-
-        // 5) 判定：jar 里有了 jw 域 cookie，或最终 URL 落到 jw 域
-        let hasJWCookie = jwCookieJar.names(for: Self.jwHost).contains(where: { $0.contains("JSESSIONID") })
-        let reachedJW = hasJWCookie
-            || (finalURL.contains("jw.xjit.edu.cn") && !finalURL.contains("/cas/login"))
-            || bodyText.contains("xsMain") || bodyText.contains("jsxsd/framework")
-        let cookieNames = jwCookieJar.names(for: Self.jwHost).joined(separator: ",")
-        await logCampus(.info, "jw", "CAS 登录", "reachedJW=\(reachedJW) cookies=[\(cookieNames)]")
-        guard reachedJW else {
-            var detail = ""
-            if let m = Self.firstMatch(in: bodyText, pattern: #"errors\s*=\s*\["([^"]{0,60})""#) {
-                detail = m
+        guard let ts = ticketURL, ts.contains("ticket="), let tu = URL(string: ts) else {
+            // 没有 ticket：可能直接 200 返回了教务主页，或服务端拒绝
+            if bodyText.contains("xsMain") || bodyText.contains("jsxsd") {
+                await logCampus(.info, "jw", "CAS 登录", "POST 直接返回教务页，无需回跳")
+                return
             }
             throw CampusError.business(code: "login_failed",
-                                       message: "教务登录未成功（\(detail.isEmpty ? "CAS 未返回有效会话" : detail)）")
+                                       message: "教务登录未成功（CAS 未返回 ticket）")
         }
+
+        // 5) 手动逐跳跟随 ticket 链（CAS → jw → LoginToXk → xsMain）
+        let (finalData, finalHTTP, finalURL) = try await jwFollowRedirects(from: tu, cookieJar: jar)
+        let finalText = String(data: finalData, encoding: .utf8) ?? ""
+        let reachedJW = finalURL.absoluteString.contains("jw.xjit.edu.cn")
+            && !finalURL.absoluteString.contains("/cas/login")
+            && (finalHTTP.statusCode == 200)
+        await logCampus(.info, "jw", "CAS 登录",
+                        "final=\(finalURL.absoluteString.suffix(50)) st=\(finalHTTP.statusCode) reached=\(reachedJW)")
+        guard reachedJW else {
+            throw CampusError.business(code: "login_failed",
+                                       message: "教务登录未成功（回跳后仍在登录页）")
+        }
+        _ = finalText
+
+        // 6) 验证：拿空教室表单页（能拿到才说明教务会话真的可用）
+        guard let checkURL = URL(string: Self.jwHost + "/jsxsd/kbcx/kbxx_classroom") else {
+            throw CampusError.network("空教室页地址非法")
+        }
+        var checkReq = URLRequest(url: checkURL)
+        checkReq.httpMethod = "GET"
+        let checkCookie = jar.header(for: checkURL)
+        if !checkCookie.isEmpty { checkReq.setValue(checkCookie, forHTTPHeaderField: "Cookie") }
+        let (checkData, checkHTTP) = try await jwRaw(checkReq)
+        jar.merge(resp: checkHTTP, for: checkURL)
+        let checkHTML = String(data: checkData, encoding: .utf8) ?? ""
+        guard checkHTML.contains("kbxx_classroom") || checkHTML.contains("xnxqh") else {
+            await logCampus(.warn, "jw", "CAS 登录", "空教室页仍是登录页（cookie=\(jar.names(for: Self.jwHost).joined(separator: ",")))")
+            throw CampusError.business(code: "login_failed",
+                                       message: "教务登录未成功（会话未建立，请重试）")
+        }
+        await logCampus(.info, "jw", "CAS 登录", "成功，空教室页可访问")
     }
 
     /// 查某天各教室的空闲情况。
@@ -1072,49 +1122,56 @@ private extension Optional where Wrapped == String {
 ///   · iOS 上 URLSession 的自动跟随重定向里，某些情况下不会把 Set-Cookie 落到共享罐子。
 /// 复现：登录后 jw 域拿不到 JSESSIONID → 空教室页返回登录页 → 报「登录未成功」。
 final class JWCookieJar: @unchecked Sendable {
-    private var cookies: [String: String] = [:]
+    /// 按 host 分桶存 cookie，避免 CAS 的 SESSION/TGC 被发到教务域（反之亦然）
+    private var cookiesByHost: [String: [String: String]] = [:]
 
-    /// 从响应里收集 Set-Cookie → 存入 jar
+    private func hostKey(_ url: URL) -> String {
+        (url.host ?? "").lowercased()
+    }
+
+    /// 从响应里收集 Set-Cookie → 存入 jar（按响应 URL 的 host 分桶）
     func merge(resp: URLResponse?, for url: URL) {
         guard let http = resp as? HTTPURLResponse else { return }
         var fields: [String: String] = [:]
         for (k, v) in http.allHeaderFields {
             if let key = k as? String, let val = v as? String { fields[key] = val }
         }
+        let key = hostKey(url)
+        var bucket = cookiesByHost[key] ?? [:]
         for c in HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
         where !c.value.isEmpty {
-            cookies[c.name] = c.value
+            bucket[c.name] = c.value
         }
+        cookiesByHost[key] = bucket
     }
 
-    /// 取该 URL 可用的 Cookie 头
+    /// 取该 URL 可用的 Cookie 头（只发同 host 的 cookie）
     func header(for url: URL) -> String {
-        let host = url.host ?? ""
-        let matched = cookies.filter { name, _ in
-            // 简单规则：同域 cookie 都带（本域名只有 CAS 与教务两个 host）
-            return true
-        }
-        return matched.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+        let bucket = cookiesByHost[hostKey(url)] ?? [:]
+        return bucket.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    /// 清空（重新登录时用，避免旧会话残留）
+    func removeAll() {
+        cookiesByHost.removeAll()
     }
 
     /// 当前 jar 里的 cookie 名（诊断用）
-    func names(for host: String) -> [String] { Array(cookies.keys) }
+    func names(for host: String) -> [String] {
+        let h = host.lowercased()
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+            .replacingOccurrences(of: "/", with: "")
+        return Array((cookiesByHost[h] ?? [:]).keys)
+    }
 }
 
-/// CAS → 教务 重定向链上的 cookie 传递器：
-/// 每跳吸收 Set-Cookie → 给下一跳重拼 Cookie 头（不让 URLSession 自己管）。
-private final class JWRedirectCookieDelegate: NSObject, URLSessionTaskDelegate {
-    let jar: JWCookieJar
-    init(jar: JWCookieJar) { self.jar = jar }
-
+/// 禁止 URLSession 自动跟随重定向：登录链路由 jwFollowRedirects 手动逐跳。
+private final class JWNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        jar.merge(resp: response, for: request.url ?? URL(string: "https://jw.xjit.edu.cn")!)
-        var req = request
-        let h = jar.header(for: request.url ?? URL(string: "https://jw.xjit.edu.cn")!)
-        if !h.isEmpty { req.setValue(h, forHTTPHeaderField: "Cookie") }
-        completionHandler(req)
+        completionHandler(nil)
     }
 }

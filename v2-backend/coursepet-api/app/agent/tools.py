@@ -48,11 +48,25 @@ def _time_to_minutes(hhmm: str) -> int:
     return int(h) * 60 + int(m)
 
 
-def _week_courses_match(course_week_parity: str, week: int) -> bool:
-    """单双周过滤：all 全上；single 仅单周；double 仅双周"""
-    if course_week_parity == "single":
+def _week_courses_match(course, week: int) -> bool:
+    """起止周 + 单双周过滤。
+
+    之前只按 week_parity 过滤，17-18 周的实践课在当前 1-16 周也被当成有效，
+    Agent 会说"今天有两节课"但实际没课。现在先按 start_week/end_week 过滤。
+    兼容：course 也可能是普通的 parity 字符串（旧调用），此时只按单双周过滤。
+    """
+    if isinstance(course, str):
+        parity = course
+        sw, ew = 1, 20
+    else:
+        parity = getattr(course, "week_parity", "all") or "all"
+        sw = getattr(course, "start_week", 1) or 1
+        ew = getattr(course, "end_week", 20) or 20
+    if week < sw or week > ew:
+        return False
+    if parity == "single":
         return week % 2 == 1
-    if course_week_parity == "double":
+    if parity == "double":
         return week % 2 == 0
     return True
 
@@ -590,7 +604,7 @@ async def _today_schedule(args: dict, user: User, db: Session) -> str:
         .where(Course.user_id == user.id, Course.day_of_week == today_dow)
         .order_by(Course.start_time)
     ).all()
-    todays = [c for c in rows if _week_courses_match(c.week_parity, week)]
+    todays = [c for c in rows if _week_courses_match(c, week)]
     if not todays:
         return f"今天（{_WEEKDAYS_CN[today_dow - 1]}）没有课，是空闲日。"
     lines = [
@@ -614,7 +628,7 @@ async def _week_schedule(args: dict, user: User, db: Session) -> str:
     if week is None:
         return "尚未设置开学日期，无法确定周数。建议用户到设置页设置开学日期。"
     rows = db.scalars(select(Course).where(Course.user_id == user.id)).all()
-    week_courses = [c for c in rows if _week_courses_match(c.week_parity, week)]
+    week_courses = [c for c in rows if _week_courses_match(c, week)]
     if not week_courses:
         return f"第{week}周整周没有课。"
 
@@ -648,7 +662,7 @@ async def _next_class(args: dict, user: User, db: Session) -> str:
         select(Course).where(Course.user_id == user.id, Course.day_of_week == today_dow)
     ).all()
     todays = sorted(
-        (c for c in rows if _week_courses_match(c.week_parity, week)),
+        (c for c in rows if _week_courses_match(c, week)),
         key=lambda c: _time_to_minutes(c.start_time),
     )
     current = next(

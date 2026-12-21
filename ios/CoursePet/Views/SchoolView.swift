@@ -15,6 +15,7 @@ struct SchoolView: View {
     @ObservedObject private var store = CampusStore.shared
 
     @State private var showLogin = false
+    @State private var showAccounts = false
     @State private var showGrades = false
     @State private var showClassroom = false
     @State private var showRecharge = false
@@ -65,6 +66,7 @@ struct SchoolView: View {
                 }
             }
             .sheet(isPresented: $showLogin) { CampusLoginView() }
+            .sheet(isPresented: $showAccounts) { CampusAccountsView() }
             .sheet(isPresented: $showGrades) { GradesDetailView() }
             .sheet(isPresented: $showClassroom) { ClassroomSearchView() }
             .sheet(isPresented: $showPayCode) { CampusPayCodeView() }
@@ -263,6 +265,23 @@ struct SchoolView: View {
                     .lineLimit(1)
             }
             Spacer()
+            // 校园账号切换入口（自由切换，不退出 CoursePet 账号）
+            Button {
+                haptic(.light)
+                showAccounts = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("切换")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundColor(.indigo)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(Color.indigo.opacity(0.10)))
+            }
+            .buttonStyle(.plain)
         }
         .padding(.vertical, 4)
         .opacity(appeared ? 1 : 0)

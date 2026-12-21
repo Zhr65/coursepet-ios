@@ -19,6 +19,14 @@
 import Foundation
 import Combine
 
+/// 一个已绑定的校园账号（同一个 CoursePet 账号下可存多个，自由切换）。
+/// session 里已含学籍信息（姓名/学院/班级）与 accessToken，这里只额外存密码用于静默重登。
+struct CampusAccount: Codable, Sendable {
+    var sid: String
+    var pwd: String
+    var session: CampusSession?
+}
+
 @MainActor
 final class CampusStore: ObservableObject {
 
@@ -37,6 +45,10 @@ final class CampusStore: ObservableObject {
     private static var credentialAccount: String   { scoped("campusCredential") }
     private static var sessionAccount: String      { scoped("campusSession") }
     private static var jwCredentialAccount: String { scoped("campusJWCredential") }
+    /// 多校园账号列表（JSON array of CampusAccount）
+    private static var accountsAccount: String     { scoped("campusAccounts") }
+    /// 当前激活的学号
+    private static var activeSIDAccount: String    { scoped("campusActiveSID") }
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -46,6 +58,10 @@ final class CampusStore: ObservableObject {
     @Published private(set) var session: CampusSession?
     /// 是否有可用的登录态（token 未过期）
     @Published private(set) var isLoggedIn: Bool = false
+    /// 已绑定的校园账号列表（自由切换用）
+    @Published private(set) var accounts: [CampusAccount] = []
+    /// 当前激活的学号
+    @Published private(set) var activeSID: String = ""
     /// 教材库存是否已查过（避免每次进页面都打图书馆）
     @Published private(set) var textbookStockLoaded = false
 
@@ -83,6 +99,7 @@ final class CampusStore: ObservableObject {
     @Published private(set) var lastScheduleSync: Date = .distantPast
 
     private init() {
+        loadAccounts()
         loadFromKeychain()
 
         // 主账号登出 / 切换 → 校园态必须跟着切，否则会显示上一个用户的电费数据。
@@ -121,29 +138,121 @@ final class CampusStore: ObservableObject {
         }
     }
 
+    // MARK: - 多账号列表
+
+    /// 从 Keychain 读账号列表；若列表为空但有旧的单账号凭据，迁移成一条。
+    private func loadAccounts() {
+        if let json = Self.keychainRead(account: Self.accountsAccount),
+           let data = json.data(using: .utf8),
+           let list = try? JSONDecoder().decode([CampusAccount].self, from: data) {
+            accounts = list
+        } else if let cred = legacyCredential(), let s = legacySession() {
+            // 迁移旧的单账号数据
+            accounts = [CampusAccount(sid: cred.sid, pwd: cred.pwd, session: s)]
+            persistAccounts()
+        } else {
+            accounts = []
+        }
+        activeSID = Self.keychainRead(account: Self.activeSIDAccount) ?? ""
+        if activeSID.isEmpty { activeSID = accounts.first?.sid ?? "" }
+    }
+
+    private func persistAccounts() {
+        guard let data = try? JSONEncoder().encode(accounts),
+              let json = String(data: data, encoding: .utf8) else { return }
+        _ = Self.keychainWrite(json, account: Self.accountsAccount)
+    }
+
+    private func legacyCredential() -> (sid: String, pwd: String)? {
+        guard let blob = Self.keychainRead(account: Self.credentialAccount),
+              let nl = blob.firstIndex(of: "\n") else { return nil }
+        let sid = String(blob[..<nl])
+        let pwd = String(blob[blob.index(after: nl)...])
+        return sid.isEmpty || pwd.isEmpty ? nil : (sid, pwd)
+    }
+
+    private func legacySession() -> CampusSession? {
+        guard let json = Self.keychainRead(account: Self.sessionAccount),
+              let data = json.data(using: .utf8),
+              let s = try? JSONDecoder().decode(CampusSession.self, from: data), s.isValid else { return nil }
+        return s
+    }
+
     // MARK: - 登录态读取
 
     private func loadFromKeychain() {
-        if let json = Self.keychainRead(account: Self.sessionAccount),
-           let data = json.data(using: .utf8),
-           let s = try? JSONDecoder().decode(CampusSession.self, from: data),
-           s.isValid {
+        // 优先用当前激活账号的会话；没有则用旧的单账号会话（兼容升级）
+        let targetSession: CampusSession? = {
+            if !activeSID.isEmpty, let acc = accounts.first(where: { $0.sid == activeSID }),
+               let s = acc.session, s.isValid { return s }
+            return legacySession()
+        }()
+        if let s = targetSession {
             session = s
             isLoggedIn = true
+            if activeSID.isEmpty { activeSID = s.username }
         } else {
             session = nil
             isLoggedIn = false
         }
     }
 
-    /// 保存的学号密码（自动重登用）
+    /// 保存的学号密码（自动重登用）——优先取当前激活账号
     private func savedCredential() -> (sid: String, pwd: String)? {
-        guard let blob = Self.keychainRead(account: Self.credentialAccount),
-              let nl = blob.firstIndex(of: "\n") else { return nil }
-        let sid = String(blob[..<nl])
-        let pwd = String(blob[blob.index(after: nl)...])
-        guard !sid.isEmpty, !pwd.isEmpty else { return nil }
-        return (sid, pwd)
+        if !activeSID.isEmpty,
+           let acc = accounts.first(where: { $0.sid == activeSID }),
+           !acc.sid.isEmpty, !acc.pwd.isEmpty {
+            return (acc.sid, acc.pwd)
+        }
+        return legacyCredential()
+    }
+
+    /// 切换到另一个已绑定的校园账号（自由切换，不退出 CoursePet 账号）
+    func switchAccount(to sid: String) async {
+        guard sid != activeSID, let acc = accounts.first(where: { $0.sid == sid }) else { return }
+        activeSID = sid
+        _ = Self.keychainWrite(sid, account: Self.activeSIDAccount)
+        // 同步旧的单账号键（保证 ensureToken / 空教室等旧路径也用新账号）
+        _ = Self.keychainWrite("\(acc.sid)\n\(acc.pwd)", account: Self.credentialAccount)
+        _ = Self.keychainWrite("\(acc.sid)\n\(acc.pwd)", account: Self.jwCredentialAccount)
+        let s = acc.session
+        session = s
+        isLoggedIn = s?.isValid ?? false
+        clearBusinessData()
+        if isLoggedIn { persist(session: s!) }
+        await refreshAll(force: true)
+    }
+
+    /// 删除一个已绑定的校园账号
+    func removeAccount(sid: String) async {
+        accounts.removeAll { $0.sid == sid }
+        persistAccounts()
+        guard activeSID == sid else { return }
+        // 删的是当前账号 → 切到第一个，或清空
+        if let next = accounts.first {
+            await switchAccount(to: next.sid)
+        } else {
+            activeSID = ""
+            session = nil
+            isLoggedIn = false
+            clearBusinessData()
+            _ = Self.keychainWrite("", account: Self.activeSIDAccount)
+            _ = Self.keychainWrite("-", account: Self.sessionAccount)
+            _ = Self.keychainWrite("-", account: Self.credentialAccount)
+        }
+    }
+
+    private func clearBusinessData() {
+        electricity = nil
+        card = nil
+        exams = []
+        grades = nil
+        textbooks = []
+        classrooms = []
+        cardTransactions = []
+        textbookStockLoaded = false
+        lastError = nil
+        lastRefresh = .distantPast
     }
 
     /// 教务凭据（空教室用）。与校园账号同源——xllite 登录成功即认为学号密码对教务有效，
@@ -175,10 +284,20 @@ final class CampusStore: ObservableObject {
 
         session = full
         isLoggedIn = true
+        activeSID = sid
         persist(session: full)
+        _ = Self.keychainWrite(sid, account: Self.activeSIDAccount)
         _ = Self.keychainWrite("\(sid)\n\(pwd)", account: Self.credentialAccount)
         // 教务同源凭据：空教室直接用这套，不再问用户
         _ = Self.keychainWrite("\(sid)\n\(pwd)", account: Self.jwCredentialAccount)
+        // 加入/更新多账号列表
+        let acc = CampusAccount(sid: sid, pwd: pwd, session: full)
+        if let i = accounts.firstIndex(where: { $0.sid == sid }) {
+            accounts[i] = acc
+        } else {
+            accounts.append(acc)
+        }
+        persistAccounts()
 
         await refreshAll(force: true)
         // 登录成功即自动把课表并进本地——用户不必再走「设置 → 导入学校课表」手点 WebView。
@@ -258,6 +377,11 @@ final class CampusStore: ObservableObject {
         session = full
         isLoggedIn = true
         persist(session: full)
+        // 回写账号列表里的会话（token 刷新后保持多账号数据同步）
+        if let i = accounts.firstIndex(where: { $0.sid == cred.sid }) {
+            accounts[i].session = full
+            persistAccounts()
+        }
         return full.accessToken
     }
 

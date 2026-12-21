@@ -305,8 +305,20 @@ final class AgentEngine: ObservableObject {
                 calendarContext: calendarContext,
                 turnsSinceExtract: shouldExtract ? 3 : serverTurnsSinceExtract) {
                 receivedAny = true
-                displayMessages.append(msg)
-                if case .assistant = msg.kind { lastAnswer = msg.text }
+                if msg.isDelta {
+                    // 流式增量：追加到最后一个 assistant 气泡（不新建消息，避免刷屏）
+                    if let last = displayMessages.indices.last,
+                       case .assistant = displayMessages[last].kind {
+                        let clean = AgentTextClean.display(msg.text)
+                        displayMessages[last].text += clean
+                    } else {
+                        displayMessages.append(ChatDisplayMessage(kind: .assistant,
+                                                                  text: AgentTextClean.display(msg.text)))
+                    }
+                } else {
+                    displayMessages.append(msg)
+                }
+                if case .assistant = msg.kind { lastAnswer += msg.text }
             }
             if !receivedAny {
                 displayMessages.append(ChatDisplayMessage(kind: .error, text: "服务器返回了空回复，再问一次试试。"))

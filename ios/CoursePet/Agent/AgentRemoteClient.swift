@@ -138,6 +138,9 @@ enum AgentRemoteClient {
             // 推理模型的回答常带首尾空行，trim 后再上屏；显示层剥掉 markdown 符号（与端侧模式同一套清洗）
             let clean = AgentTextClean.display(text.trimmingCharacters(in: .whitespacesAndNewlines))
             return ChatDisplayMessage(kind: .assistant, text: clean)
+        case "assistant_delta":
+            // 流式增量：kind 特殊标记为 delta，text 是这一小段；由 AgentEngine 追加到当前气泡
+            return ChatDisplayMessage(kind: .assistant, text: text, isDelta: true)
         case "tool_trace":
             return ChatDisplayMessage(kind: .toolTrace(text), text: text)
         case "card":
@@ -165,7 +168,7 @@ enum AgentRemoteClient {
         // 空课表不上推：避免 OCR 还没导入就把服务器上已有的课表清空
         guard !dm.courses.isEmpty else { return }
         let fingerprint = dm.courses
-            .map { "\($0.id)|\($0.name)|\($0.teacher)|\($0.location)|\($0.dayOfWeek)|\($0.startTime)|\($0.endTime)|\($0.weekParity.rawValue)" }
+            .map { "\($0.id)|\($0.name)|\($0.teacher)|\($0.location)|\($0.dayOfWeek)|\($0.startTime)|\($0.endTime)|\($0.weekParity.rawValue)|\($0.startWeek)|\($0.endWeek)" }
             .sorted()
             .joined(separator: ";") + "#\(dm.semesterStartDate)"
         guard fingerprint != lastCoursesFingerprint else { return }
@@ -182,6 +185,9 @@ enum AgentRemoteClient {
                     "end_time": c.endTime,
                     // iOS 的 .both 与服务器端的 "all" 是同一语义，映射后再传
                     "week_parity": c.weekParity == .both ? "all" : c.weekParity.rawValue,
+                    // 起止周：Agent 据此过滤，避免 17-18 周的实践课在 1-16 周被误报
+                    "start_week": c.startWeek,
+                    "end_week": c.endWeek,
                 ]
             }
             var body: [String: Any] = ["courses": courses]

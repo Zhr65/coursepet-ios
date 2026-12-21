@@ -39,7 +39,6 @@ struct FocusStatsCard: View {
                 Text(formatHM(todayMinutes))
                     .font(.system(size: 38, weight: .bold, design: .rounded))
                     .foregroundColor(.primary)
-                    .contentTransition(.numericText())
                 HStack(spacing: 14) {
                     Label("\(todaySessions.count) 段", systemImage: "circle.grid.2x2")
                     Label("累计 \(formatHM(totalMinutes))", systemImage: "clock.arrow.circlepath")
@@ -70,22 +69,23 @@ struct FocusStatsCard: View {
     }
 }
 
-// MARK: - 详情页（展开态）
+// MARK: - 详情页（展开态）——番茄ToDo 风格数据统计
 
-/// 专注统计详情：径向展开的时间轴。
-///
-/// 视觉结构（由内向外）：
-///   ① 中心圆 —— 今日总时长，配一圈进度环（相对 8 小时目标，纯粹是视觉锚点）
-///   ② 放射线 —— 每段专注一条，角度按当日时间分布（0:00 在正上，顺时针）
-///   ③ 时间轴列表 —— 每段：开始时刻 · 时长 · 任务名
+/// 专注统计详情：区间切换 + 趋势图 + 任务/时段分布 + 明细。
+/// 参考番茄ToDo 的数据页：顶部大数字 + 日/周/月/年切换，
+/// 中间按日期的柱状趋势图，下面任务分布与时段热力，最后时间轴明细。
 struct FocusStatsDetailView: View {
     let namespace: Namespace.ID
+    /// 全部专注记录（跨区间统计用）
+    let allSessions: [FocusSession]
+    /// 今日记录（兼容旧字段）
     let todaySessions: [FocusSession]
     let totalMinutes: Int
     let onCollapse: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var appeared = false
+    @State private var range: FocusStatsRange = .week
 
     private var todayMinutes: Int {
         todaySessions.reduce(0) { $0 + $1.durationSeconds } / 60
@@ -96,13 +96,16 @@ struct FocusStatsDetailView: View {
             GlassBackdrop().ignoresSafeArea()
 
             ScrollView {
-                VStack(spacing: 22) {
-                    radialHero
-                    breakdownSection
-                    todayTimeline
+                VStack(spacing: 18) {
+                    heroCard
+                    rangePicker
+                    trendCard
+                    taskDistributionCard
+                    timeOfDayCard
+                    timelineCard
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
                 .padding(.bottom, 40)
             }
         }
@@ -110,195 +113,153 @@ struct FocusStatsDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button("收起") {
-                    onCollapse()
-                }
+                Button("收起") { onCollapse() }
             }
         }
         .onAppear {
-            withAnimation(.spring(response: 0.55, dampingFraction: 0.78)) {
-                appeared = true
-            }
+            withAnimation(.spring(response: 0.55, dampingFraction: 0.78)) { appeared = true }
         }
     }
 
-    // MARK: ① 中心圆 + ② 放射线
+    // MARK: 顶部大数字
 
-    /// 径向英雄区：中心写总时长，外圈画每段的放射线。
-    /// 放射线是本页唯一的「会动的装饰」——展开时从 0 扫到全长，
-    /// 长短对应时长、颜色对应任务，一眼看出「今天几段、哪几段最长」。
-    private var radialHero: some View {
-        ZStack {
-            // 背景环：8 小时目标刻度，纯视觉参照
-            Circle()
-                .stroke(Color.secondary.opacity(0.12), lineWidth: 1)
-                .frame(width: 250, height: 250)
-
-            Circle()
-                .stroke(Color.secondary.opacity(0.08), lineWidth: 1)
-                .frame(width: 170, height: 170)
-
-            // 放射线
-            ForEach(Array(todaySessions.enumerated()), id: \.element.id) { index, session in
-                radialSpoke(session: session, index: index, total: todaySessions.count)
+    private var heroCard: some View {
+        let (minutes, count, avg) = rangeSummary
+        return VStack(spacing: 8) {
+            HStack {
+                Text(rangeLabel(range) + "专注")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Image(systemName: "chart.bar.xaxis")
+                    .foregroundColor(.indigo.opacity(0.7))
             }
-
-            // 中心卡片（与折叠卡共用 namespace，形成形变过渡）
-            VStack(spacing: 4) {
-                Text("今日")
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(formatHM(minutes))
+                    .font(.system(size: 40, weight: .bold, design: .rounded))
+                    .foregroundColor(.primary)
+                    .matchedGeometryEffect(id: "focusStatsCard", in: namespace)
+                Text("· \(count) 段")
                     .font(.caption)
                     .foregroundColor(.secondary)
-                Text(formatHM(todayMinutes))
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                    .foregroundColor(.primary)
-                Text("\(todaySessions.count) 段")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
             }
-            .frame(width: 120, height: 120)
-            .background(
-                Circle()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 1))
-                    .matchedGeometryEffect(id: "focusStatsCard", in: namespace)
-            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text("日均 \(formatHM(avg))")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(height: 280)
+        .padding(16)
+        .background(GlassSurface(cornerRadius: 18, cheap: true))
+        .opacity(appeared ? 1 : 0)
+        .offset(y: appeared ? 0 : -12)
     }
 
-    /// 单条放射线：角度按「当天时间轴」分布，长度按时长。
-    ///
-    /// 角度取 start 在 6:00–24:00 之间的比例 × 360°，这样一天的专注在圆环上
-    /// 就是一条从早到晚的弧，而不是按序号均分（均分会丢掉「几点开始」的信息）。
-    private func radialSpoke(session: FocusSession, index: Int, total: Int) -> some View {
-        let calendar = Calendar.current
-        let hour = calendar.component(.hour, from: session.start)
-        let minute = calendar.component(.minute, from: session.start)
-        // 0 点对齐正上方，一天 24 小时铺满 360°
-        let dayFraction = (Double(hour) + Double(minute) / 60) / 24.0
-        let angle = Angle.degrees(dayFraction * 360 - 90)
+    // MARK: 区间切换
 
-        // 时长映射到长度：15 分钟 → 20pt，4 小时 → 95pt（封顶）
-        let minutes = Double(session.durationSeconds) / 60
-        let length = min(95, 20 + minutes * 0.45)
-        let color = FocusPalette.colors(session.colorIndex).0
-
-        return Capsule()
-            .fill(
-                LinearGradient(colors: [color.opacity(0.95), color.opacity(0.35)],
-                               startPoint: .top, endPoint: .bottom)
-            )
-            .frame(width: 5, height: appeared ? length : 0)
-            .offset(y: -(62 + length / 2))
-            .rotationEffect(angle)
-            .animation(
-                .spring(response: 0.6, dampingFraction: 0.72)
-                    .delay(Double(index) * 0.06),
-                value: appeared
-            )
+    private var rangePicker: some View {
+        HStack(spacing: 0) {
+            ForEach(FocusStatsRange.allCases, id: \.self) { r in
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { range = r }
+                } label: {
+                    Text(r.rawValue)
+                        .font(.subheadline.weight(range == r ? .bold : .medium))
+                        .foregroundColor(range == r ? .white : .secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(range == r ? Color.indigo : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(GlassSurface(cornerRadius: 14, cheap: true))
     }
 
-    // MARK: ③ 分段明细
+    // MARK: 趋势柱状图
 
-    private var breakdownSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("按任务")
+    private var trendCard: some View {
+        let bars = trendBars
+        let peak = bars.map { $0.minutes }.max() ?? 1
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("专注趋势")
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(.secondary)
-
-            let grouped = groupByTask()
-            if grouped.isEmpty {
-                Text("今天还没有专注记录")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
+            if bars.isEmpty {
+                Text("该区间还没有专注记录")
+                    .font(.caption).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 20)
             } else {
-                ForEach(grouped, id: \.name) { item in
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(FocusPalette.colors(item.colorIndex).0)
-                            .frame(width: 10, height: 10)
-                        Text(item.name).font(.subheadline)
-                        Spacer()
-                        Text("\(item.count) 段")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                        Text(formatHM(item.minutes))
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(.primary)
-                            .frame(width: 68, alignment: .trailing)
+                HStack(alignment: .bottom, spacing: 4) {
+                    ForEach(bars) { bar in
+                        VStack(spacing: 4) {
+                            ZStack(alignment: .bottom) {
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(Color.secondary.opacity(0.12))
+                                    .frame(height: 90)
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(LinearGradient(colors: [.indigo, .purple],
+                                                         startPoint: .bottom, endPoint: .top))
+                                    .frame(height: peak > 0 ? max(3, 90 * CGFloat(bar.minutes) / CGFloat(peak)) : 3)
+                            }
+                            Text(bar.label)
+                                .font(.system(size: 8))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
                     }
-                    // 占比条
-                    GeometryReader { geo in
-                        let ratio = todayMinutes > 0 ? Double(item.minutes) / Double(todayMinutes) : 0
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(FocusPalette.colors(item.colorIndex).0.opacity(0.75))
-                            .frame(width: max(2, geo.size.width * ratio), height: 4)
-                    }
-                    .frame(height: 4)
                 }
+                .frame(height: 120)
             }
         }
         .padding(16)
         .background(GlassSurface(cornerRadius: 18, cheap: true))
     }
 
-    private var todayTimeline: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("今天的时间轴")
+    // MARK: 任务分布
+
+    private var taskDistributionCard: some View {
+        let grouped = groupByTask(in: rangeSessions)
+        let total = grouped.reduce(0) { $0 + $1.minutes }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("任务分布")
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(.secondary)
-
-            if todaySessions.isEmpty {
-                Text("今天还没有专注记录")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
+            if grouped.isEmpty {
+                Text("暂无数据")
+                    .font(.caption).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 16)
             } else {
-                ForEach(sortedSessions, id: \.id) { session in
-                    HStack(alignment: .top, spacing: 12) {
-                        // 时间列
-                        VStack(alignment: .trailing, spacing: 1) {
-                            Text(timeText(session.start))
-                                .font(.system(size: 13, weight: .medium, design: .rounded))
-                            Text(timeText(endDate(session)))
-                                .font(.system(size: 11, design: .rounded))
-                                .foregroundColor(.secondary)
-                        }
-                        .frame(width: 48, alignment: .trailing)
-
-                        // 竖线 + 圆点
-                        VStack(spacing: 0) {
-                            Circle()
-                                .fill(FocusPalette.colors(session.colorIndex).0)
-                                .frame(width: 8, height: 8)
-                                .padding(.top, 5)
-                            Rectangle()
-                                .fill(Color.secondary.opacity(0.18))
-                                .frame(width: 1)
-                        }
-                        .frame(width: 8)
-
-                        // 内容
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(session.taskName)
-                                .font(.subheadline)
-                            HStack(spacing: 6) {
-                                Text("专注 \(formatHM(session.durationSeconds / 60))")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                if !session.completed {
-                                    Text("中途结束")
-                                        .font(.caption2)
-                                        .foregroundColor(.orange)
-                                }
+                // 堆叠条
+                GeometryReader { geo in
+                    HStack(spacing: 2) {
+                        ForEach(grouped, id: \.name) { item in
+                            if total > 0 {
+                                FocusPalette.colors(item.colorIndex).0
+                                    .frame(width: max(2, geo.size.width * CGFloat(item.minutes) / CGFloat(total)))
                             }
                         }
-                        Spacer()
                     }
-                    .padding(.bottom, 4)
+                    .frame(height: 12)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .frame(height: 12)
+                ForEach(grouped, id: \.name) { item in
+                    HStack(spacing: 8) {
+                        Circle().fill(FocusPalette.colors(item.colorIndex).0).frame(width: 9, height: 9)
+                        Text(item.name).font(.caption)
+                        Spacer()
+                        Text("\(item.count) 段")
+                            .font(.caption2).foregroundColor(.secondary)
+                        Text(formatHM(item.minutes))
+                            .font(.caption.weight(.medium))
+                            .frame(width: 56, alignment: .trailing)
+                    }
                 }
             }
         }
@@ -306,25 +267,160 @@ struct FocusStatsDetailView: View {
         .background(GlassSurface(cornerRadius: 18, cheap: true))
     }
 
-    // MARK: 工具
+    // MARK: 时段分布（热力）
 
-    private var sortedSessions: [FocusSession] {
-        todaySessions.sorted { $0.start < $1.start }
+    private var timeOfDayCard: some View {
+        let slots = timeOfDaySlots
+        let peak = slots.map { $0.minutes }.max() ?? 1
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("专注时段")
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.secondary)
+            HStack(alignment: .bottom, spacing: 3) {
+                ForEach(slots) { slot in
+                    VStack(spacing: 3) {
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(Color.indigo.opacity(peak > 0 ? 0.25 + 0.75 * Double(slot.minutes) / Double(peak) : 0.15))
+                            .frame(height: 44)
+                        Text(slot.label)
+                            .font(.system(size: 7))
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            Text("按开始时间统计（0 点 / 6 点 / 12 点 / 18 点 …）")
+                .font(.caption2).foregroundColor(.secondary)
+        }
+        .padding(16)
+        .background(GlassSurface(cornerRadius: 18, cheap: true))
     }
 
-    private func endDate(_ session: FocusSession) -> Date {
-        session.start.addingTimeInterval(Double(session.durationSeconds))
+    // MARK: 时间轴明细
+
+    private var timelineCard: some View {
+        let items = Array(rangeSessions.sorted { $0.start > $1.start }.prefix(20))
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("最近专注")
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.secondary)
+            if items.isEmpty {
+                Text("暂无记录")
+                    .font(.caption).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 16)
+            } else {
+                ForEach(items, id: \.id) { session in
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text(timeText(session.start)).font(.system(size: 12, weight: .medium, design: .rounded))
+                            Text(timeText(endDate(session))).font(.system(size: 10, design: .rounded)).foregroundColor(.secondary)
+                        }.frame(width: 42, alignment: .trailing)
+                        Circle().fill(FocusPalette.colors(session.colorIndex).0).frame(width: 8, height: 8).padding(.top, 4)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(session.taskName).font(.subheadline)
+                            Text("专注 \(formatHM(session.durationSeconds / 60))\(session.completed ? "" : " · 中途结束")")
+                                .font(.caption2).foregroundColor(session.completed ? .secondary : .orange)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(GlassSurface(cornerRadius: 18, cheap: true))
     }
 
-    private func timeText(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f.string(from: date)
+    // MARK: - 统计口径
+
+    private var rangeSessions: [FocusSession] {
+        let cal = Calendar.current
+        let now = Date()
+        switch range {
+        case .day:
+            return allSessions.filter { cal.isDate($0.start, inSameDayAs: now) }
+        case .week:
+            guard let start = cal.dateInterval(of: .weekOfYear, for: now)?.start else { return allSessions }
+            return allSessions.filter { $0.start >= start }
+        case .month:
+            guard let start = cal.dateInterval(of: .month, for: now)?.start else { return allSessions }
+            return allSessions.filter { $0.start >= start }
+        case .year:
+            guard let start = cal.dateInterval(of: .year, for: now)?.start else { return allSessions }
+            return allSessions.filter { $0.start >= start }
+        }
     }
 
-    private func groupByTask() -> [(name: String, colorIndex: Int, minutes: Int, count: Int)] {
+    private var rangeSummary: (minutes: Int, count: Int, avg: Int) {
+        let sessions = rangeSessions
+        guard !sessions.isEmpty else { return (0, 0, 0) }
+        let secs = sessions.reduce(0) { $0 + $1.durationSeconds }
+        let minutes = secs / 60
+        let cal = Calendar.current
+        let days: Int
+        switch range {
+        case .day: days = 1
+        case .week: days = 7
+        case .month: days = 30
+        case .year: days = 365
+        }
+        return (minutes, sessions.count, minutes / max(1, days))
+    }
+
+    private struct TrendBar: Identifiable { let id = UUID(); let label: String; let minutes: Int }
+
+    private var trendBars: [TrendBar] {
+        let cal = Calendar.current
+        let sessions = rangeSessions
+        switch range {
+        case .day:
+            // 今天按小时（每 2 小时一格）
+            var buckets = Array(repeating: 0, count: 12)
+            for s in sessions {
+                let h = cal.component(.hour, from: s.start)
+                buckets[h / 2] += s.durationSeconds / 60
+            }
+            return buckets.enumerated().map { TrendBar(label: "\($0.offset*2)", minutes: $0.element) }
+        case .week:
+            var buckets = Array(repeating: 0, count: 7)
+            let weekdays = ["一","二","三","四","五","六","日"]
+            for s in sessions {
+                let w = cal.component(.weekday, from: s.start) // 1=周日
+                let idx = (w + 5) % 7 // 周一=0
+                buckets[idx] += s.durationSeconds / 60
+            }
+            return buckets.enumerated().map { TrendBar(label: weekdays[$0.offset], minutes: $0.element) }
+        case .month:
+            var buckets: [Int: Int] = [:]
+            for s in sessions {
+                let d = cal.component(.day, from: s.start)
+                buckets[d, default: 0] += s.durationSeconds / 60
+            }
+            return buckets.keys.sorted().map { TrendBar(label: "\($0)", minutes: buckets[$0] ?? 0) }
+        case .year:
+            var buckets = Array(repeating: 0, count: 12)
+            for s in sessions {
+                let m = cal.component(.month, from: s.start)
+                buckets[m - 1] += s.durationSeconds / 60
+            }
+            return buckets.enumerated().map { TrendBar(label: "\($0.offset+1)月", minutes: $0.element) }
+        }
+    }
+
+    private struct Slot: Identifiable { let id = UUID(); let label: String; let minutes: Int }
+
+    private var timeOfDaySlots: [Slot] {
+        let cal = Calendar.current
+        var buckets = Array(repeating: 0, count: 12) // 每 2 小时
+        for s in rangeSessions {
+            let h = cal.component(.hour, from: s.start)
+            buckets[h / 2] += s.durationSeconds / 60
+        }
+        return buckets.enumerated().map { Slot(label: "\($0.offset*2)", minutes: $0.element) }
+    }
+
+    private func groupByTask(in sessions: [FocusSession]) -> [(name: String, colorIndex: Int, minutes: Int, count: Int)] {
         var map: [String: (colorIndex: Int, seconds: Int, count: Int)] = [:]
-        for s in todaySessions {
+        for s in sessions {
             var cur = map[s.taskName] ?? (s.colorIndex, 0, 0)
             cur.seconds += s.durationSeconds
             cur.count += 1
@@ -335,6 +431,21 @@ struct FocusStatsDetailView: View {
             .sorted { $0.minutes > $1.minutes }
     }
 
+    private func rangeLabel(_ r: FocusStatsRange) -> String {
+        switch r {
+        case .day: return "今日"
+        case .week: return "本周"
+        case .month: return "本月"
+        case .year: return "今年"
+        }
+    }
+
+    private func endDate(_ session: FocusSession) -> Date {
+        session.start.addingTimeInterval(Double(session.durationSeconds))
+    }
+    private func timeText(_ date: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "HH:mm"; return f.string(from: date)
+    }
     private func formatHM(_ minutes: Int) -> String {
         let h = minutes / 60, m = minutes % 60
         if h > 0 && m > 0 { return "\(h)h\(m)m" }

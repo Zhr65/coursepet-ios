@@ -51,6 +51,16 @@ class MockEl extends MockNode {
     return out;
   }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  /// 抽取器里用 tr.closest('table') 判断行是否属于当前表格；mock 里按祖先链找
+  closest(sel) {
+    const tags = sel.split(',').map((s) => s.trim().toUpperCase());
+    let node = this;
+    while (node) {
+      if (node.tagName && tags.includes(node.tagName)) return node;
+      node = node.parent;
+    }
+    return null;
+  }
   getElementById(id) {
     // 递归：表单可能嵌在容器里（真实 DOM 也是全文档查找）
     if (this.attrs.id === id) return this;

@@ -84,6 +84,10 @@ def on_startup() -> None:
         # 记忆命中时间：衰减层的时间基准（不是创建时间）。
         # 一条半年没提但每次都被召回的偏好，不该因为"记得早"被判成过时。
         conn.execute(text("ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS last_hit_at TIMESTAMP NULL"))
+        # 课程起止周：教务课表逐门课自带。之前只有 week_parity，
+        # 17-18 周的实践课在 1-16 周也被算作有效 → Agent 报"今天有课"但实际没课。
+        conn.execute(text("ALTER TABLE courses ADD COLUMN IF NOT EXISTS start_week INTEGER DEFAULT 1"))
+        conn.execute(text("ALTER TABLE courses ADD COLUMN IF NOT EXISTS end_week INTEGER DEFAULT 20"))
 
     # 首次启动种管理员：env 给的 ADMIN_USERNAME 不存在则创建（临时密码写日志），
     # 已存在则把 is_admin 置 true（保证 env 是单一事实源；不处理 → 改 env 没用）
@@ -520,7 +524,8 @@ def get_courses(user: User = Depends(get_current_user),
         "courses": [
             {"name": c.name, "teacher": c.teacher, "location": c.location,
              "day_of_week": c.day_of_week, "start_time": c.start_time,
-             "end_time": c.end_time, "week_parity": c.week_parity}
+             "end_time": c.end_time, "week_parity": c.week_parity,
+             "start_week": c.start_week, "end_week": c.end_week}
             for c in rows
         ],
     }
