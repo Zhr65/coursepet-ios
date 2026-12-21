@@ -54,7 +54,8 @@ struct ChatDisplayMessage: Identifiable {
     }
     let id = UUID()
     let kind: Kind
-    let text: String
+    /// var：流式回答要把增量片段追加进同一个气泡（只读时是 let，编译不过）
+    var text: String
     /// 流式增量片段：true = 这是 answer 的一小段，应追加到上一条 assistant 气泡而不是新建
     var isDelta: Bool = false
     /// 拍照多模态：用户气泡里展示的图片（仅 user 消息携带）
