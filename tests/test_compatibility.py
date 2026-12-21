@@ -12,7 +12,7 @@
 import os
 import re
 
-ROOT = r'D:\AI\CoursePet\ios'
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ios')
 IOS17_PATTERNS = {
     '.numericText()': 'iOS 17 contentTransition(.numericText())',
     '.phaseAnimator': 'iOS 17 phaseAnimator',

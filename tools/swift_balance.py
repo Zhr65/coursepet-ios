@@ -20,7 +20,8 @@
 import os
 import sys
 
-ROOT = r'D:\AI\CoursePet\ios'
+# 相对本文件定位 ios 目录（Windows 本机与 Codemagic macOS 通用）
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ios')
 
 
 class Lexer:

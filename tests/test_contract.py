@@ -8,11 +8,13 @@
 """
 import os
 
-ROOT = r'D:\AI\CoursePet'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def read(rel):
-    with open(os.path.join(ROOT, rel), encoding='utf-8') as f:
+    # 反斜杠在 macOS 上不是路径分隔符，统一成正斜杠（本机 Windows / Codemagic macOS 通用）
+    rel = rel.replace('\\', '/')
+    with open(os.path.join(ROOT, rel.replace('/', os.sep)), encoding='utf-8') as f:
         return f.read()
 
 
@@ -51,7 +53,7 @@ def main():
     check('多账号模型', 'struct CampusAccount' in store)
     check('账号切换方法', 'func switchAccount' in store)
     check('账号列表持久化', 'campusAccounts' in store)
-    check('账号管理 UI', os.path.exists(os.path.join(ROOT, r'ios\CoursePet\Views\CampusAccountsView.swift')))
+    check('账号管理 UI', os.path.exists(os.path.join(ROOT, 'ios', 'CoursePet', 'Views', 'CampusAccountsView.swift')))
 
     # 空教室手动 cookie 链
     capi = read(r'ios\CoursePet\Agent\CampusAPI.swift')
@@ -70,7 +72,9 @@ def main():
     check('趋势图', 'trendBars' in focus)
     check('时段分布', 'timeOfDaySlots' in focus)
 
-    check('dist 静态分发路由已挂载', 'from .static_dist import mount_static' in be_main and 'mount_static(app)' in be_main)
+    # 软件源路由（曾因覆盖 main.py 丢失，导致 /dist/apps.json 404）
+    check('dist 静态分发路由已挂载', 'from .static_dist import mount_static' in be_main
+          and 'mount_static(app)' in be_main)
 
     print('✔ 前后端契约检查全部通过')
 

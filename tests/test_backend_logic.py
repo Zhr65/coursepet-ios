@@ -8,16 +8,17 @@
 """
 import sys
 import types
+import os
 from datetime import date
 
-ROOT = r'D:\AI\CoursePet'
+# 相对本文件定位仓库根（本机 Windows 与 Codemagic macOS 通用）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def load_week_module():
-    sys.path.insert(0, ROOT + r'\v2-backend\coursepet-api')
     import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        'week', ROOT + r'\v2-backend\coursepet-api\app\agent\week.py')
+    week_path = os.path.join(ROOT, 'v2-backend', 'coursepet-api', 'app', 'agent', 'week.py')
+    spec = importlib.util.spec_from_file_location('week', week_path)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return m
